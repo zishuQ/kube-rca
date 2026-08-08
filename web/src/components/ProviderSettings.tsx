@@ -11,12 +11,13 @@ interface Props {
   onSelectedModelsChange: (value: ModelOverrides) => void;
 }
 
-const selectableRoles: ModelRole[] = ["answer", "rewrite", "planner"];
+const selectableRoles: ModelRole[] = ["answer", "rewrite", "planner", "grader"];
 
 const roleLabels: Record<ModelRole, string> = {
   answer: "答案生成",
   rewrite: "检索改写",
   planner: "分步规划",
+  grader: "证据评估",
   summary: "摘要生成"
 };
 

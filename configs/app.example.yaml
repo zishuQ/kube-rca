@@ -72,6 +72,16 @@ model_gateway:
           model: deepseek-v4-flash
           max_output_tokens: 600
           temperature: 0
+    grader:
+      targets:
+        - provider: relay
+          model: gpt-5.6-luna
+          max_output_tokens: 600
+          temperature: 0
+        - provider: deepseek
+          model: deepseek-v4-flash
+          max_output_tokens: 600
+          temperature: 0
     summary:
       targets:
         - provider: relay
@@ -97,12 +107,24 @@ planner:
   fast_timeout_ms: 3000
   fast_retrieval_tokens: 6000
   deep_max_steps: 4
-  deep_max_rewrite_calls: 2
-  deep_timeout_ms: 12000
+  deep_max_rewrite_calls: 3
+  deep_timeout_ms: 30000
   deep_retrieval_tokens: 12000
   deep_agent_calls: 3
   generation_input_tokens: 16000
   max_variants_per_rewrite: 3
+
+agentic_rag:
+  checkpoint_path: data/langgraph_checkpoints.sqlite3
+  graph_version: deep-v1
+  max_retrieval_rounds: 3
+  max_control_calls: 3
+  max_answer_repairs: 1
+  max_parallel_branches: 6
+  recursion_limit: 32
+  completed_checkpoint_ttl_hours: 24
+  interrupted_checkpoint_ttl_hours: 168
+  event_retention_hours: 168
 
 retrieval:
   bm25_limit: 30

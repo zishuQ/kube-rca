@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from cloud_diag.answer.citation_validator import CitationValidator
 from cloud_diag.answer.composer import AnswerComposer
 from cloud_diag.answer.evidence_graph import EvidenceGraphBuilder
@@ -91,6 +93,37 @@ async def test_end_to_end_diagnosis_with_bm25_and_verified_citation(
             force_depth="fast",
         )
     )
+    deep_result = await service.diagnose(
+        DiagnosisRequest(
+            question="Pod 一直 CrashLoopBackOff，如何定位根因并修复？",
+            artifacts=IncidentArtifacts(
+                events=["reason: BackOff\nmessage: Back-off restarting failed container"]
+            ),
+            force_depth="deep",
+        )
+    )
+    stream_request = DiagnosisRequest(
+        question="CrashLoopBackOff container startup failure",
+        artifacts=IncidentArtifacts(logs=["first attachment\nERROR startup failed"]),
+        force_depth="deep",
+    )
+    stream_id = await service.start_stream(stream_request)
+    await service._background_tasks[stream_id]
+    stream_result = service.get_stream_result(stream_id)
+    stream_events = service.events.list_after(stream_id, 0)
+    assert await service.resume_stream(stream_id, stream_request) == stream_id
+    with pytest.raises(ValueError, match="INPUT_HASH_MISMATCH"):
+        await service.resume_stream(
+            stream_id,
+            stream_request.model_copy(
+                update={
+                    "artifacts": IncidentArtifacts(
+                        logs=["first attachment\nERROR startup failed\nchanged tail"]
+                    )
+                }
+            ),
+        )
+    await service.close()
     await reranker.close()
     assert result.route.depth == "fast"
     assert {item.language for item in result.variants}.issuperset({"zh-CN", "en"})
@@ -99,3 +132,17 @@ async def test_end_to_end_diagnosis_with_bm25_and_verified_citation(
     assert result.evidence_graph.nodes
     run = database.fetch_one("SELECT status FROM query_runs WHERE id = ?", (result.run_id,))
     assert run and run["status"] == "completed"
+    assert deep_result.route.depth == "deep"
+    assert deep_result.planner_trace is not None
+    assert deep_result.planner_trace.steps
+    assert deep_result.answer.citations
+    agent_run = database.fetch_one(
+        "SELECT status FROM agent_runs WHERE run_id=?", (deep_result.run_id,)
+    )
+    assert agent_run and agent_run["status"] == "completed"
+    assert stream_result is not None
+    assert stream_result.run_id == stream_id
+    assert [event.sequence for event in stream_events] == list(
+        range(1, len(stream_events) + 1)
+    )
+    assert stream_events[-1].event_type == "run.completed"

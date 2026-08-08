@@ -13,6 +13,8 @@ authors = [{ name = "Cloud Native LightRAG Contributors" }]
 dependencies = [
   "fastapi==0.116.1",
   "httpx==0.28.1",
+  "langgraph==1.2.2",
+  "langgraph-checkpoint-sqlite==3.1.1",
   "pydantic==2.11.7",
   "PyYAML==6.0.2",
   "python-dotenv==1.2.2",

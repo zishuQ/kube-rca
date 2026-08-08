@@ -17,7 +17,7 @@
 - `extensions/cloud_native_lightrag` 是安装到 LightRAG Server 内的原生扩展；容器从仓内源码构建 LightRAG。
 - 产品应用仍通过稳定 REST 边界调用 LightRAG，避免把垂直业务逻辑耦合进核心。
 - 复用 LightRAG 的 F/R/V/P Chunking、图/向量检索、原生 Rerank 接口、References 和 RAGAS 能力。
-- 独立新增云原生规范化、中英对齐、FTS5、RRF、受限 Planner、逐 Claim Citation Validator、Evidence Graph 和垂直评测集。
+- 独立新增云原生规范化、中英对齐、FTS5、RRF、LangGraph Agentic RAG、逐 Claim Citation Validator、Evidence Graph 和垂直评测集。
 - 应用层 Provider Gateway 原生支持 OpenAI Responses、DeepSeek/OpenAI-compatible、角色级模型路由和有界故障转移。
 
 模型接入见 [`docs/PROVIDERS.md`](docs/PROVIDERS.md)；数据库、向量库、图数据库、Embedding
@@ -31,8 +31,9 @@
 flowchart TD
     A["官方文档与故障材料"] --> B["云原生规范化与双语对齐"]
     B --> C["SQLite FTS5 + LightRAG 图/向量索引"]
-    C --> D["Fast 路由或受限 Deep Planner"]
-    D --> E["RRF、Rerank、Citation 与 Evidence Graph"]
+    C --> D["Fast 路由或 LangGraph Deep Agent"]
+    D --> E["Evidence Grader 与有界检索循环"]
+    E --> F["RRF、Rerank、Citation 与 Evidence Graph"]
 ```
 
 LightRAG 知识图谱是语料检索结构，Evidence Graph 是本次答案中 Claim、Evidence、Source 的可验证关系；两者不会混用，也不会展示模型思维链。
@@ -48,7 +49,9 @@ LightRAG 知识图谱是语料检索结构，Evidence Graph 是本次答案中 C
 - FTS5 使用代码感知 ASCII Token 与 CJK 双字串预分词。
 - BM25 和 LightRAG 候选按稳定 `section_id` 聚合，再用 Weighted RRF 融合。
 - 可选 `BAAI/bge-reranker-v2-m3` 或 Qwen3-Reranker Cohere-compatible 服务。
-- Planner 只允许固定检索动作，不存在 Shell、MCP、任意 HTTP 或代码执行器。
+- Deep Agent 使用 LangGraph `StateGraph`、条件边和 `Send` 并行检索；只允许固定检索动作，不存在 Shell、MCP、任意 HTTP 或代码执行器。
+- 证据先经确定性规则评分，边界情况才调用独立 `grader` 模型；主要 Claim 缺少引用时最多回检索一次。
+- Deep Graph 使用独立 SQLite checkpoint，支持节点事件流和中断恢复；checkpoint 不保存 Incident 附件正文。
 - 主要 Claim 没有有效证据时自动标记为 `speculation`。
 - 常见密码、Token、Authorization 和私钥在处理用户材料前脱敏；默认不持久化原始 Incident 输入。
 
@@ -135,7 +138,7 @@ docker compose run --rm --no-deps \
   --database /app/data/cloud_diag.sqlite3 --progress-every 100
 ```
 
-实体索引保存在 SQLite 的独立表中，保留 section 来源、抽取器和置信度。深度 Planner 可以
+实体索引保存在 SQLite 的独立表中，保留 section 来源、抽取器和置信度。Deep Agent 可以
 沿高置信实体关系补充相关 section；Evidence Graph 会把关系和原始证据一起展示。该索引不
 生成逐 chunk 的自然语言总结，只有最终回答需要可读解释时才按需调用回答模型。
 
@@ -385,13 +388,19 @@ curl -X POST http://localhost:8000/api/v1/diagnoses \
   }'
 ```
 
-`force_depth` 可设为 `fast` 或 `deep`，默认由路由器决定。深度检索默认限制：4 步、2 次 Rewrite、12 秒、12K 检索 Token；配置模型还设置了不可突破的上限。
+`force_depth` 可设为 `fast` 或 `deep`，默认由路由器决定。Deep Graph 默认限制为 3 个检索轮次、3 次 Planner/Grader 控制调用、1 次引用纠错、30 秒 active runtime 和 12K 检索 Token；服务停机及等待客户端重新提交附件的时间不计入 active runtime。
+
+节点级流式诊断使用 `POST /api/v1/diagnoses/stream`。响应是 SSE，`X-Agent-Run-ID`
+提供运行 ID；`GET /api/v1/diagnosis-runs/{run_id}/events` 按 `Last-Event-ID` 重放事件，
+`POST /api/v1/diagnosis-runs/{run_id}/resume` 在重新校验脱敏附件哈希后恢复 checkpoint，最终
+结果从 `GET /api/v1/diagnosis-runs/{run_id}/result` 读取。进度事件只包含节点、动作、数量、
+评分和 reason code，不包含候选正文或模型思维链。
 
 请求还可设置 `products` 和 `product_versions`。这些字段会进入检索 Query，并在生成答案前对映射回来源注册表的候选进行严格过滤，防止不同产品版本的证据混入答案。
 
 如果未配置答案 LLM，系统使用保守的抽取式降级答案，仍执行 Citation 校验。LightRAG 或 Reranker 失败会被标记为 degraded，而不会伪造证据。
 
-## Planner 安全模型
+## Agentic RAG 安全模型
 
 允许动作只有：
 
@@ -402,10 +411,15 @@ SEARCH_LIGHTRAG_NAIVE
 SEARCH_LIGHTRAG_LOCAL
 EXPAND_BILINGUAL
 FOLLOW_ALIGNED_SECTION
+FOLLOW_ENTITY_RELATIONS
 STOP
 ```
 
-当前确定性 Policy 不会调用未实现的扩展动作；每步只记录动作和枚举原因码。动作签名去重用于循环检测。Planner 不接受 URL、命令、工具名称或动态函数。
+当前向量优先模式只开放 BM25 和 LightRAG `naive`；当 `LIGHTRAG_SKIP_KG=false` 且生产启动能力探测确认图索引可用后，才开放 `mix/local` 和实体关系动作。每步只记录动作和枚举原因码，动作签名和规范化查询共同用于循环检测。Planner/Grader 不接受 URL、命令、工具名称或动态函数。
+
+LangGraph checkpoint 默认写入 `data/langgraph_checkpoints.sqlite3`，与业务 SQLite 分离；
+`LANGGRAPH_STRICT_MSGPACK=true`，LangSmith tracing 默认关闭。当前 SQLite saver 面向单 API
+实例，多副本部署应切换为 Postgres checkpointer。
 
 ## Citation 与 Evidence Graph
 
@@ -444,7 +458,7 @@ A/B 分桶使用实验 Salt 与 Subject ID 的 SHA-256，SQLite 只保存再次�
 1. LightRAG mix 基线。
 2. 加双语 Rewrite。
 3. 加 BM25、RRF、融合后 Rerank。
-4. 加深度路由和 Planner。
+4. 加深度路由和 LangGraph Agentic RAG。
 5. 加 Citation Validator 与 Evidence Graph。
 
 `POST /api/v1/baselines/lightrag` 提供 LightRAG-only 对照组，直接启用其内置 Reranker、生成与 References；完整链路则使用 `/query/data`，在 BM25/RRF 之后只做一次最终 Rerank。
@@ -458,7 +472,7 @@ mypy
 cd web && npm run typecheck && npm run build
 ```
 
-测试包括上游源码摘要、补丁零 fuzz 应用、原生扩展握手、规范化、FTS5、双语 Rewrite、RRF、Planner 限制、Citation 追踪、LightRAG REST Contract、端到端入库/查询和评测指标。
+测试包括上游源码摘要、补丁零 fuzz 应用、原生扩展握手、规范化、FTS5、双语 Rewrite、RRF、LangGraph 循环与事件脱敏、Citation 追踪、LightRAG REST Contract、端到端入库/查询和评测指标。
 
 ## 已知运维边界
 

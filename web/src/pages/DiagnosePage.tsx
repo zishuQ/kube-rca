@@ -13,8 +13,9 @@ import {
   X
 } from "lucide-react";
 
-import { diagnose, listProviders, normalizeModelOverrides, readModelOverrides, saveModelOverrides } from "../api/client";
-import type { DiagnosisInput, DiagnosisResult, ModelOverrides } from "../api/types";
+import { diagnose, diagnoseStream, listProviders, normalizeModelOverrides, readModelOverrides, saveModelOverrides } from "../api/client";
+import type { AgentEvent, DiagnosisInput, DiagnosisResult, ModelOverrides } from "../api/types";
+import { AgentProgress } from "../components/AgentProgress";
 import { CitationPanel } from "../components/CitationPanel";
 import { DiagnosisView } from "../components/DiagnosisView";
 import { EvidenceGraph } from "../components/EvidenceGraph";
@@ -47,6 +48,7 @@ export function DiagnosePage() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [modelOverrides, setModelOverrides] = useState<ModelOverrides>(() => readModelOverrides());
   const [modelConfigurationReady, setModelConfigurationReady] = useState(false);
+  const [agentEvent, setAgentEvent] = useState<AgentEvent | null>(null);
   const activeRequest = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -84,8 +86,12 @@ export function DiagnosePage() {
     setLoading(true);
     setError(null);
     setLastInput(input);
+    setAgentEvent(null);
     try {
-      setResult(await diagnose(input, controller.signal));
+      const nextResult = input.force_depth === "deep"
+        ? await diagnoseStream(input, setAgentEvent, controller.signal)
+        : await diagnose(input, controller.signal);
+      setResult(nextResult);
       setQuestion("");
       setTab("citations");
     } catch (value) {
@@ -106,6 +112,7 @@ export function DiagnosePage() {
     setResult(null);
     setError(null);
     setLastInput(null);
+    setAgentEvent(null);
     setQuestion("");
     setSidebarOpen(false);
   }
@@ -188,6 +195,8 @@ export function DiagnosePage() {
                 onOpenModelSettings={() => setSettingsOpen(true)}
                 modelOverrides={activeModelOverrides}
               />
+
+              {loading && lastInput?.force_depth === "deep" && <AgentProgress event={agentEvent} />}
 
               {error && <div className="error-banner" role="alert"><X size={17} aria-hidden="true" /> {error}</div>}
 

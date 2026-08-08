@@ -452,6 +452,22 @@ p { line-height: 1.65; }
   font-size: 0.78rem;
 }
 
+.agent-progress {
+  min-height: 52px;
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) 20px;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 4px 0;
+  padding: 0 10px;
+  color: var(--muted-strong);
+}
+.agent-progress__icon { width: 30px; height: 30px; display: grid; place-items: center; color: var(--text); background: var(--surface-soft); border-radius: 50%; }
+.agent-progress > div { min-width: 0; display: grid; gap: 3px; }
+.agent-progress strong { overflow: hidden; color: var(--text-soft); font-size: 0.76rem; text-overflow: ellipsis; white-space: nowrap; }
+.agent-progress span { color: var(--muted); font-size: 0.66rem; }
+.agent-progress > svg { color: var(--muted); }
+
 .conversation {
   width: min(1060px, calc(100% - 48px));
   margin: 0 auto;

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from cloud_diag.answer.citation_validator import CitationValidator
@@ -16,6 +17,8 @@ from cloud_diag.ingest.normalizers import default_registry
 from cloud_diag.ingest.service import IngestionService
 from cloud_diag.planner.agent import PlannerAgent
 from cloud_diag.planner.executor import BoundedPlanner
+from cloud_diag.planner.followup import FollowupPlanner
+from cloud_diag.planner.grader import EvidenceGrader
 from cloud_diag.planner.policy import PlannerPolicy
 from cloud_diag.provenance.source_registry import SourceRegistry
 from cloud_diag.providers.gateway import ModelGateway
@@ -54,6 +57,7 @@ class Container:
         self.normalizers = default_registry()
         rewrite_llm = self.model_gateway.for_role("rewrite")
         planner_llm = self.model_gateway.for_role("planner")
+        grader_llm = self.model_gateway.for_role("grader") or planner_llm
         answer_llm = self.model_gateway.for_role("answer")
         self.rewriter = QueryRewriter(self.terminology, self.tokenizer, rewrite_llm)
         self.bm25 = BM25Retriever(self.database, self.tokenizer)
@@ -98,9 +102,31 @@ class Container:
             ),
             self.composer,
             EvidenceGraphBuilder(self.entity_index),
+            EvidenceGrader(
+                grader_llm,
+                sufficient_coverage=settings.agentic_rag.sufficient_coverage,
+                insufficient_coverage=settings.agentic_rag.insufficient_coverage,
+                minimum_relevance=settings.agentic_rag.minimum_relevance,
+            ),
+            FollowupPlanner(planner_llm),
         )
 
+    async def start(self) -> None:
+        # Configuration is fail-closed: vector-only ingestion never exposes
+        # graph retrieval actions. The readiness contract verifies the remote
+        # capability before production traffic is admitted.
+        kg_ready = not self.settings.lightrag.vector_only_ingestion
+        if kg_ready and self.settings.environment == "production":
+            try:
+                async with asyncio.timeout(2):
+                    capabilities = await self.lightrag.capabilities()
+                kg_ready = not capabilities.vector_only_ingestion
+            except Exception:
+                kg_ready = False
+        await self.diagnosis.start(kg_ready=kg_ready)
+
     async def close(self) -> None:
+        await self.diagnosis.close()
         await self.lightrag.close()
         await self.model_gateway.close()
         await self.reranker_client.close()

@@ -1,5 +1,5 @@
 export type ClaimStatus = "supported" | "inference" | "speculation";
-export type ModelRole = "answer" | "rewrite" | "planner" | "summary";
+export type ModelRole = "answer" | "rewrite" | "planner" | "grader" | "summary";
 
 export interface ModelOverride {
   provider: string;
@@ -139,4 +139,21 @@ export interface DiagnosisInput {
   products?: Array<"kubernetes">;
   product_versions?: string[];
   model_overrides?: ModelOverrides;
+}
+
+export interface AgentEvent {
+  version: number;
+  run_id: string;
+  sequence: number;
+  timestamp: string;
+  node?: string;
+  action?: string;
+  status?: string;
+  retrieval_round?: number;
+  candidate_count?: number;
+  coverage?: number;
+  score?: number;
+  verdict?: string;
+  reason_codes?: string[];
+  diagnosis_id?: string;
 }

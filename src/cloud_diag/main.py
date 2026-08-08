@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 
 from cloud_diag import __version__
 from cloud_diag.api.routes_diagnose import router as diagnosis_router
+from cloud_diag.api.routes_diagnose import run_router
 from cloud_diag.api.routes_evaluation import router as evaluation_router
 from cloud_diag.api.routes_health import router as health_router
 from cloud_diag.api.routes_ingest import router as ingest_router
@@ -26,6 +27,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.container = Container(resolved)
         try:
+            await app.state.container.start()
             yield
         finally:
             await app.state.container.close()
@@ -41,11 +43,13 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         allow_origins=resolved.cors_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type", "X-API-Key"],
+        allow_headers=["Content-Type", "X-API-Key", "Last-Event-ID"],
+        expose_headers=["X-Agent-Run-ID"],
     )
     app.include_router(health_router)
     app.include_router(ingest_router)
     app.include_router(diagnosis_router)
+    app.include_router(run_router)
     app.include_router(evaluation_router)
     app.include_router(providers_router)
 

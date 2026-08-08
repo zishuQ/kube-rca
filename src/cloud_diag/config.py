@@ -41,7 +41,7 @@ class LLMSettings(BaseModel):
 
 
 ProviderAdapter = Literal["openai_responses", "openai_compatible"]
-ModelRole = Literal["answer", "rewrite", "planner", "summary"]
+ModelRole = Literal["answer", "rewrite", "planner", "grader", "summary"]
 ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh", "max"]
 
 
@@ -157,12 +157,30 @@ class PlannerSettings(BaseModel):
     fast_timeout_ms: int = Field(default=3000, ge=500, le=10000)
     fast_retrieval_tokens: int = Field(default=6000, ge=1000, le=16000)
     deep_max_steps: int = Field(default=4, ge=2, le=6)
-    deep_max_rewrite_calls: int = Field(default=2, ge=1, le=3)
-    deep_timeout_ms: int = Field(default=12000, ge=2000, le=30000)
+    deep_max_rewrite_calls: int = Field(default=3, ge=1, le=4)
+    deep_timeout_ms: int = Field(default=30000, ge=2000, le=30000)
     deep_retrieval_tokens: int = Field(default=12000, ge=2000, le=24000)
     deep_agent_calls: int = Field(default=3, ge=0, le=4)
     generation_input_tokens: int = Field(default=16000, ge=2000, le=32000)
     max_variants_per_rewrite: int = Field(default=3, ge=2, le=4)
+
+
+class AgenticRAGSettings(BaseModel):
+    checkpoint_path: Path | None = None
+    graph_version: str = Field(default="deep-v1", pattern=r"^[a-z0-9-]{1,32}$")
+    max_retrieval_rounds: int = Field(default=3, ge=1, le=6)
+    max_control_calls: int = Field(default=3, ge=0, le=8)
+    max_answer_repairs: int = Field(default=1, ge=0, le=2)
+    max_parallel_branches: int = Field(default=6, ge=1, le=12)
+    recursion_limit: int = Field(default=32, ge=8, le=100)
+    sufficient_coverage: float = Field(default=0.8, ge=0, le=1)
+    insufficient_coverage: float = Field(default=0.5, ge=0, le=1)
+    minimum_relevance: float = Field(default=0.35, ge=0, le=1)
+    completed_checkpoint_ttl_hours: int = Field(default=24, ge=1, le=720)
+    interrupted_checkpoint_ttl_hours: int = Field(default=168, ge=1, le=2160)
+    event_retention_hours: int = Field(default=168, ge=1, le=2160)
+    stream_poll_ms: int = Field(default=150, ge=50, le=2000)
+    stream_heartbeat_seconds: int = Field(default=15, ge=5, le=60)
 
 
 class RetrievalSettings(BaseModel):
@@ -190,6 +208,7 @@ class AppSettings(BaseModel):
     model_gateway: ModelGatewaySettings = ModelGatewaySettings()
     reranker: RerankerSettings = RerankerSettings()
     planner: PlannerSettings = PlannerSettings()
+    agentic_rag: AgenticRAGSettings = AgenticRAGSettings()
     retrieval: RetrievalSettings = RetrievalSettings()
 
     @field_validator("cors_origins")
@@ -218,6 +237,7 @@ class AppSettings(BaseModel):
         overrides: dict[str, Any] = {}
         env_map = {
             "CLOUD_DIAG_DATABASE": ("database_path",),
+            "CLOUD_DIAG_CHECKPOINT_DATABASE": ("agentic_rag", "checkpoint_path"),
             "CLOUD_DIAG_API_KEY": ("api_key",),
             "LIGHTRAG_BASE_URL": ("lightrag", "base_url"),
             "LIGHTRAG_API_KEY": ("lightrag", "api_key"),

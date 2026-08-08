@@ -59,6 +59,31 @@ class AnswerComposer:
             degraded=degraded,
         )
 
+    async def compose_extractive(
+        self,
+        run_id: str,
+        question: str,
+        candidates: list[Candidate],
+        *,
+        degraded: bool = True,
+    ) -> DiagnosticAnswer:
+        evidence = {f"E{index}": item for index, item in enumerate(candidates, start=1)}
+        drafts = self._extractive_fallback(evidence)
+        validated = self.validator.validate(run_id, drafts, evidence)
+        supported = [claim for claim in validated.claims if claim.status != "speculation"]
+        summary = (
+            supported[0].text
+            if supported
+            else "当前证据不足，以下内容均已标记为推测，需要继续核实。"
+        )
+        return DiagnosticAnswer(
+            summary=summary,
+            claims=validated.claims,
+            citations=validated.citations,
+            warnings=list(dict.fromkeys([*validated.warnings, "GENERATION_DEGRADED"])),
+            degraded=degraded,
+        )
+
     async def _draft(
         self, question: str, evidence: dict[str, Candidate]
     ) -> list[ClaimDraft]:
@@ -163,4 +188,3 @@ class AnswerComposer:
 def _first_line(text: str, limit: int = 280) -> str:
     value = next((line.strip() for line in text.splitlines() if line.strip()), text.strip())
     return value[:limit]
-

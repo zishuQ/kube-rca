@@ -103,6 +103,8 @@ services:
     environment:
       CLOUD_DIAG_CONFIG: /app/configs/app.example.yaml
       CLOUD_DIAG_DATABASE: /app/data/cloud_diag.sqlite3
+      CLOUD_DIAG_CHECKPOINT_DATABASE: /app/data/langgraph_checkpoints.sqlite3
+      LANGGRAPH_STRICT_MSGPACK: "true"
       CLOUD_DIAG_API_KEY: ${CLOUD_DIAG_API_KEY:?set CLOUD_DIAG_API_KEY}
       LIGHTRAG_BASE_URL: ${LIGHTRAG_BASE_URL:-http://lightrag:9621}
       LIGHTRAG_API_KEY: ${LIGHTRAG_API_KEY:?set LIGHTRAG_API_KEY}

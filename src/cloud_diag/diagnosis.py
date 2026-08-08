@@ -2,10 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 import time
+import uuid
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
-from typing import Literal
+from functools import partial
+from pathlib import Path
+from typing import Any, Literal, cast
 
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from pydantic import BaseModel, Field
 
 from cloud_diag.answer.composer import AnswerComposer
@@ -17,8 +24,12 @@ from cloud_diag.db.connection import Database
 from cloud_diag.ingest.normalizers import DocumentInput, NormalizationContext, NormalizerRegistry
 from cloud_diag.ingest.redaction import redact_secrets
 from cloud_diag.planner.actions import PlannerTrace
+from cloud_diag.planner.agentic_graph import DeepAgenticGraph, DeepGraphContext, DeepRAGState
 from cloud_diag.planner.budget import BudgetExceeded, PlannerBudget
+from cloud_diag.planner.events import AgentEventStore
 from cloud_diag.planner.executor import BoundedPlanner
+from cloud_diag.planner.followup import FollowupPlanner
+from cloud_diag.planner.grader import EvidenceGrader
 from cloud_diag.provenance.hashing import sha256_text, stable_id
 from cloud_diag.providers.models import ModelCallTrace
 from cloud_diag.providers.tracing import capture_model_calls
@@ -26,6 +37,8 @@ from cloud_diag.retrieval.engine import RetrievalEngine
 from cloud_diag.retrieval.models import Candidate, QueryVariant, RetrievalBundle, RetrievalEvent
 from cloud_diag.retrieval.rewrite import QueryRewriter
 from cloud_diag.retrieval.router import DepthRouter, RouteDecision
+
+logger = logging.getLogger(__name__)
 
 
 class IncidentArtifacts(BaseModel):
@@ -51,7 +64,7 @@ class DiagnosisRequest(BaseModel):
     )
     product_versions: list[str] = Field(default_factory=list, max_length=10)
     model_overrides: dict[ModelRole, ModelOverride] = Field(
-        default_factory=dict, max_length=4
+        default_factory=dict, max_length=5
     )
 
 
@@ -80,6 +93,8 @@ class DiagnosisService:
         planner: BoundedPlanner,
         composer: AnswerComposer,
         graph_builder: EvidenceGraphBuilder,
+        grader: EvidenceGrader | None = None,
+        followup_planner: FollowupPlanner | None = None,
     ) -> None:
         self.database = database
         self.settings = settings
@@ -90,6 +105,79 @@ class DiagnosisService:
         self.planner = planner
         self.composer = composer
         self.graph_builder = graph_builder
+        self.events = AgentEventStore(database)
+        self.grader = grader or EvidenceGrader(None)
+        self.followup_planner = followup_planner or FollowupPlanner(None)
+        self.deep_graph: DeepAgenticGraph | None = None
+        self._checkpointer_context: AbstractAsyncContextManager[AsyncSqliteSaver] | None = None
+        self._start_lock = asyncio.Lock()
+        self._background_tasks: dict[str, asyncio.Task[None]] = {}
+        self._kg_ready = not settings.lightrag.vector_only_ingestion
+
+    async def start(self, *, kg_ready: bool | None = None) -> None:
+        if self.deep_graph is not None:
+            return
+        async with self._start_lock:
+            if self.deep_graph is not None:
+                return
+            os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
+            os.environ.setdefault("LANGCHAIN_TRACING_V2", "false")
+            os.environ.setdefault("LANGSMITH_TRACING", "false")
+            checkpoint_path = self.settings.agentic_rag.checkpoint_path
+            if checkpoint_path is None:
+                checkpoint_path = self.database.path.with_name("langgraph_checkpoints.sqlite3")
+            Path(checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
+            context = AsyncSqliteSaver.from_conn_string(str(checkpoint_path))
+            saver = await context.__aenter__()
+            await saver.setup()
+            self._checkpointer_context = cast(
+                AbstractAsyncContextManager[AsyncSqliteSaver], context
+            )
+            self._kg_ready = self._kg_ready if kg_ready is None else kg_ready
+            self.deep_graph = DeepAgenticGraph(
+                checkpointer=saver,
+                settings=self.settings.agentic_rag,
+                planner_settings=self.settings.planner,
+                rewriter=self.rewriter,
+                retrieval=self.retrieval,
+                registry=self.retrieval.registry,
+                grader=self.grader,
+                followup_planner=self.followup_planner,
+                composer=self.composer,
+                graph_builder=self.graph_builder,
+                events=self.events,
+                start_run=self._graph_start_run,
+                persist_result=self._persist_result,
+                kg_ready=self._kg_ready,
+            )
+            self.events.interrupt_running()
+            expired = self.events.cleanup(
+                self.settings.agentic_rag.completed_checkpoint_ttl_hours,
+                self.settings.agentic_rag.interrupted_checkpoint_ttl_hours,
+                self.settings.agentic_rag.event_retention_hours,
+            )
+            for run_id in expired:
+                try:
+                    await saver.adelete_thread(run_id)
+                except Exception:
+                    logger.warning(
+                        "Unable to delete expired LangGraph checkpoint; will retry",
+                        exc_info=True,
+                    )
+                    continue
+                self.events.mark_checkpoint_deleted(run_id)
+
+    async def close(self) -> None:
+        for task in self._background_tasks.values():
+            if not task.done():
+                task.cancel()
+        if self._background_tasks:
+            await asyncio.gather(*self._background_tasks.values(), return_exceptions=True)
+        self._background_tasks.clear()
+        if self._checkpointer_context is not None:
+            await self._checkpointer_context.__aexit__(None, None, None)
+            self._checkpointer_context = None
+            self.deep_graph = None
 
     async def diagnose(self, request: DiagnosisRequest) -> DiagnosisResult:
         with capture_model_calls() as model_trace:
@@ -108,16 +196,20 @@ class DiagnosisService:
         route = self.router.decide(request.question, artifact_kinds)
         if request.force_depth:
             route = RouteDecision(depth=request.force_depth, reason_codes=["USER_OVERRIDE"])
-        budget = self._budget(route.depth)
-        budget.consume_rewrite()
-        retrieval_query = request.question
-        if incident_clues:
-            retrieval_query = f"{request.question}\n故障信号：{' '.join(incident_clues)}"
-        if request.products or request.product_versions:
-            retrieval_query += (
-                f"\n目标产品：{' '.join(request.products)} "
-                f"目标版本：{' '.join(request.product_versions)}"
+        retrieval_query = self._retrieval_query(request, incident_clues)
+        if route.depth == "deep":
+            return await self._diagnose_deep(
+                request,
+                run_id,
+                route,
+                retrieval_query,
+                incident_candidates,
+                artifact_kinds,
+                model_trace,
             )
+
+        budget = self._budget("fast")
+        budget.consume_rewrite()
         try:
             async with asyncio.timeout(budget.remaining_seconds):
                 variants = await self.rewriter.rewrite(
@@ -136,29 +228,20 @@ class DiagnosisService:
         )
         planner_trace: PlannerTrace | None = None
         try:
-            if route.depth == "deep":
-                bundle, planner_trace = await self.planner.run(
-                    retrieval_query,
-                    variants,
-                    self.retrieval,
-                    budget,
-                    self.rewriter,
-                )
-            else:
+            try:
+                async with asyncio.timeout(budget.remaining_seconds):
+                    bundle = await self.retrieval.fast_search(retrieval_query, variants)
+            except TimeoutError:
+                bundle = RetrievalBundle(candidates=[], degraded=True)
+            bounded: list[Candidate] = []
+            for candidate in bundle.candidates:
                 try:
-                    async with asyncio.timeout(budget.remaining_seconds):
-                        bundle = await self.retrieval.fast_search(retrieval_query, variants)
-                except TimeoutError:
-                    bundle = RetrievalBundle(candidates=[], degraded=True)
-                bounded: list[Candidate] = []
-                for candidate in bundle.candidates:
-                    try:
-                        budget.add_context(candidate.text)
-                    except BudgetExceeded:
-                        bundle.degraded = True
-                        break
-                    bounded.append(candidate)
-                bundle.candidates = bounded
+                    budget.add_context(candidate.text)
+                except BudgetExceeded:
+                    bundle.degraded = True
+                    break
+                bounded.append(candidate)
+            bundle.candidates = bounded
             if request.products or request.product_versions:
                 before = len(bundle.candidates)
                 bundle.candidates = [
@@ -221,6 +304,288 @@ class DiagnosisService:
                 (datetime.now(UTC).isoformat(), type(exc).__name__, run_id),
             )
             raise
+
+    async def _diagnose_deep(
+        self,
+        request: DiagnosisRequest,
+        run_id: str,
+        route: RouteDecision,
+        retrieval_query: str,
+        incident_candidates: list[Candidate],
+        artifact_kinds: list[str],
+        model_trace: list[ModelCallTrace],
+        *,
+        resume: bool = False,
+        lease_acquired: bool = False,
+    ) -> DiagnosisResult:
+        await self.start()
+        assert self.deep_graph is not None
+        input_hash = self._input_hash(request)
+        self.events.create(run_id, input_hash, self.settings.agentic_rag.graph_version)
+        owner = f"sync-{uuid.uuid4().hex}"
+        if not lease_acquired and not self.events.acquire(run_id, owner):
+            existing = self.events.result(run_id)
+            if existing is not None:
+                return DiagnosisResult.model_validate(existing)
+            raise RuntimeError("Diagnosis run is already active")
+        initial = self._deep_initial_state(
+            request, run_id, route, retrieval_query, input_hash
+        )
+        context = self._deep_context(incident_candidates, artifact_kinds, model_trace)
+        try:
+            state = await self.deep_graph.run(initial, context, resume=resume)
+            result = DiagnosisResult.model_validate(state["result"])
+            result.model_trace = list(model_trace)
+            self._persist_model_trace(run_id, model_trace)
+            self.events.complete(run_id, result.model_dump(mode="json"))
+            return result
+        except asyncio.CancelledError:
+            self.events.fail(run_id, "EXECUTION_CANCELLED", interrupted=True)
+            self.events.emit(
+                run_id,
+                "run.failed",
+                {
+                    "node": "graph",
+                    "status": "interrupted",
+                    "error_code": "EXECUTION_CANCELLED",
+                    "recoverable": True,
+                },
+            )
+            raise
+        except Exception as exc:
+            self.events.fail(run_id, type(exc).__name__)
+            if self.events.get(run_id):
+                self.events.emit(
+                    run_id,
+                    "run.failed",
+                    {
+                        "node": "graph",
+                        "status": "failed",
+                        "error_code": type(exc).__name__,
+                        "recoverable": True,
+                    },
+                )
+            row = self.database.fetch_one("SELECT id FROM query_runs WHERE id=?", (run_id,))
+            if row:
+                self.database.execute(
+                    "UPDATE query_runs SET status='failed', finished_at=?, error=? WHERE id=?",
+                    (datetime.now(UTC).isoformat(), type(exc).__name__, run_id),
+                )
+            raise
+
+    async def start_stream(self, request: DiagnosisRequest) -> str:
+        await self.start()
+        run_id = stable_id(
+            "run", datetime.now(UTC).isoformat(), request.question, length=24
+        )
+        incident_candidates, artifact_kinds, incident_clues = self._incident_evidence(
+            run_id, request.artifacts
+        )
+        route = RouteDecision(depth="deep", reason_codes=["STREAM_DEEP"])
+        retrieval_query = self._retrieval_query(request, incident_clues)
+        input_hash = self._input_hash(request)
+        self.events.create(run_id, input_hash, self.settings.agentic_rag.graph_version)
+        owner = f"stream-{uuid.uuid4().hex}"
+        if not self.events.acquire(run_id, owner):
+            raise RuntimeError("Diagnosis run is already active")
+        self._background_tasks[run_id] = asyncio.create_task(
+            self._background_deep(
+                request,
+                run_id,
+                route,
+                retrieval_query,
+                incident_candidates,
+                artifact_kinds,
+                resume=False,
+            )
+        )
+        self._background_tasks[run_id].add_done_callback(
+            partial(self._discard_background_task, run_id)
+        )
+        return run_id
+
+    async def resume_stream(self, run_id: str, request: DiagnosisRequest) -> str:
+        await self.start()
+        record = self.events.get(run_id)
+        if record is None:
+            raise KeyError(run_id)
+        if record.status == "expired":
+            raise KeyError(run_id)
+        if record.graph_version != self.settings.agentic_rag.graph_version:
+            raise ValueError("GRAPH_VERSION_MISMATCH")
+        incident_candidates, artifact_kinds, incident_clues = self._incident_evidence(
+            run_id, request.artifacts
+        )
+        if self._input_hash(request) != record.input_hash:
+            raise ValueError("INPUT_HASH_MISMATCH")
+        if record.status == "completed":
+            return run_id
+        active = self._background_tasks.get(run_id)
+        if active is not None and not active.done():
+            return run_id
+        owner = f"resume-{uuid.uuid4().hex}"
+        if not self.events.acquire(run_id, owner):
+            raise RuntimeError("Diagnosis run is already active")
+        route = RouteDecision(depth="deep", reason_codes=["CHECKPOINT_RESUME"])
+        self._background_tasks[run_id] = asyncio.create_task(
+            self._background_deep(
+                request,
+                run_id,
+                route,
+                self._retrieval_query(request, incident_clues),
+                incident_candidates,
+                artifact_kinds,
+                resume=True,
+            )
+        )
+        self._background_tasks[run_id].add_done_callback(
+            partial(self._discard_background_task, run_id)
+        )
+        return run_id
+
+    def _discard_background_task(
+        self, run_id: str, _task: asyncio.Task[None]
+    ) -> None:
+        self._background_tasks.pop(run_id, None)
+
+    async def _background_deep(
+        self,
+        request: DiagnosisRequest,
+        run_id: str,
+        route: RouteDecision,
+        retrieval_query: str,
+        incident_candidates: list[Candidate],
+        artifact_kinds: list[str],
+        *,
+        resume: bool,
+    ) -> None:
+        with capture_model_calls() as model_trace:
+            try:
+                await self._diagnose_deep(
+                    request,
+                    run_id,
+                    route,
+                    retrieval_query,
+                    incident_candidates,
+                    artifact_kinds,
+                    model_trace,
+                    resume=resume,
+                    lease_acquired=True,
+                )
+            except Exception:
+                return
+
+    def get_stream_result(self, run_id: str) -> DiagnosisResult | None:
+        payload = self.events.result(run_id)
+        return DiagnosisResult.model_validate(payload) if payload else None
+
+    def _deep_initial_state(
+        self,
+        request: DiagnosisRequest,
+        run_id: str,
+        route: RouteDecision,
+        retrieval_query: str,
+        input_hash: str,
+    ) -> DeepRAGState:
+        return {
+            "run_id": run_id,
+            "graph_version": self.settings.agentic_rag.graph_version,
+            "question": request.question,
+            "retrieval_query": retrieval_query,
+            "route": route.model_dump(mode="json"),
+            "products": list(request.products),
+            "product_versions": list(request.product_versions),
+            "input_hash": input_hash,
+            "model_overrides": {
+                role: choice.model_dump(mode="json")
+                for role, choice in request.model_overrides.items()
+            },
+        }
+
+    @staticmethod
+    def _deep_context(
+        incident_candidates: list[Candidate],
+        artifact_kinds: list[str],
+        model_trace: list[ModelCallTrace],
+    ) -> DeepGraphContext:
+        return {
+            "incident_candidates": [
+                item.model_dump(mode="json") for item in incident_candidates
+            ],
+            "artifact_kinds": artifact_kinds,
+            "incident_clues": [
+                clue
+                for candidate in incident_candidates
+                for clue in _extract_clues(candidate.text)
+            ][:20],
+            "model_trace": model_trace,
+        }
+
+    @staticmethod
+    def _retrieval_query(request: DiagnosisRequest, incident_clues: list[str]) -> str:
+        retrieval_query = request.question
+        if incident_clues:
+            retrieval_query = f"{request.question}\n故障信号：{' '.join(incident_clues)}"
+        if request.products or request.product_versions:
+            retrieval_query += (
+                f"\n目标产品：{' '.join(request.products)} "
+                f"目标版本：{' '.join(request.product_versions)}"
+            )
+        return retrieval_query
+
+    def _input_hash(self, request: DiagnosisRequest) -> str:
+        artifacts: list[dict[str, object]] = []
+        groups = (
+            ("logs", request.artifacts.logs),
+            ("yaml", request.artifacts.yaml),
+            ("events", request.artifacts.events),
+        )
+        for kind, values in groups:
+            for index, value in enumerate(values):
+                content = (
+                    redact_secrets(value)
+                    if self.settings.redact_incident_inputs
+                    else value
+                )
+                artifacts.append(
+                    {
+                        "kind": kind,
+                        "order": index,
+                        "content_sha256": sha256_text(content),
+                    }
+                )
+        manifest = {
+            "version": "incident-redaction-v1",
+            "question": request.question,
+            "force_depth": request.force_depth,
+            "products": request.products,
+            "product_versions": request.product_versions,
+            "model_overrides": {
+                role: choice.model_dump(mode="json")
+                for role, choice in sorted(request.model_overrides.items())
+            },
+            "artifacts": artifacts,
+        }
+        return sha256_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True))
+
+    def _graph_start_run(
+        self,
+        run_id: str,
+        question: str,
+        route: dict[str, Any],
+        variants: list[QueryVariant],
+        overrides: dict[str, Any],
+    ) -> None:
+        self._start_run(
+            run_id,
+            question,
+            RouteDecision.model_validate(route),
+            variants,
+            {
+                cast(ModelRole, role): ModelOverride.model_validate(choice)
+                for role, choice in overrides.items()
+            },
+        )
 
     def _budget(self, depth: str) -> PlannerBudget:
         settings = self.settings.planner
@@ -333,6 +698,13 @@ class DiagnosisService:
             INSERT INTO query_runs(
                 id, query_text, query_language, route, status, config_json, started_at
             ) VALUES (?, ?, ?, ?, 'running', ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                query_text=excluded.query_text,
+                query_language=excluded.query_language,
+                route=excluded.route,
+                status='running',
+                config_json=excluded.config_json,
+                error=NULL
             """,
             (
                 run_id,
@@ -402,6 +774,11 @@ class DiagnosisService:
         elapsed_ms: int,
     ) -> None:
         with self.database.transaction() as connection:
+            connection.execute("DELETE FROM evidence_edges WHERE run_id=?", (run_id,))
+            connection.execute("DELETE FROM evidence_nodes WHERE run_id=?", (run_id,))
+            connection.execute("DELETE FROM citations WHERE run_id=?", (run_id,))
+            connection.execute("DELETE FROM claims WHERE run_id=?", (run_id,))
+            connection.execute("DELETE FROM retrieval_hits WHERE run_id=?", (run_id,))
             for candidate in bundle.candidates:
                 connection.execute(
                     """

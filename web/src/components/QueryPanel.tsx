@@ -28,7 +28,7 @@ interface Props {
 const depthOptions: Array<{ value: Depth; label: string; description: string }> = [
   { value: "auto", label: "自动路由", description: "根据问题复杂度选择检索深度" },
   { value: "fast", label: "快速检索", description: "BM25、向量与图检索一次融合" },
-  { value: "deep", label: "深度检索", description: "受限 Planner 分步补充证据" }
+  { value: "deep", label: "深度检索", description: "循环评估并补充证据" }
 ];
 
 export function QueryPanel({ compact = false, loading, question, onQuestionChange, onSubmit, onOpenModelSettings, modelOverrides }: Props) {
