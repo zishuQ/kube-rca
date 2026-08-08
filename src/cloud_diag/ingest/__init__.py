@@ -1,0 +1,2 @@
+"""Cloud-native ingestion pipeline."""
+

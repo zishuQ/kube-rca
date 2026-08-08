@@ -1,0 +1,1 @@
+# Bootstrapping clusters with kubeadm

@@ -1,0 +1,142 @@
+export type ClaimStatus = "supported" | "inference" | "speculation";
+export type ModelRole = "answer" | "rewrite" | "planner" | "summary";
+
+export interface ModelOverride {
+  provider: string;
+  model: string;
+}
+
+export type ModelOverrides = Partial<Record<ModelRole, ModelOverride>>;
+
+export interface Citation {
+  id: string;
+  evidence_id: string;
+  claim_id: string;
+  section_id: string;
+  evidence_kind: "official_doc" | "curated_doc" | "incident_input";
+  title: string;
+  source_url: string;
+  language: string;
+  product_version: string;
+  commit_sha: string;
+  license_id?: string | null;
+  quote: string;
+  verified: boolean;
+}
+
+export interface Claim {
+  id: string;
+  category: "observation" | "root_cause" | "action" | "risk";
+  text: string;
+  status: ClaimStatus;
+  major: boolean;
+  confidence: number;
+  citation_ids: string[];
+}
+
+export interface EvidenceNode {
+  id: string;
+  node_type: "query" | "plan" | "symptom" | "claim" | "evidence" | "source" | "entity";
+  label: string;
+  data: Record<string, unknown>;
+}
+
+export interface EvidenceEdge {
+  id: string;
+  source: string;
+  target: string;
+  edge_type: string;
+  data: Record<string, unknown>;
+}
+
+export interface RetrievalEvent {
+  action: string;
+  query: string;
+  variant_id: string;
+  result_count: number;
+  elapsed_ms: number;
+  status: "ok" | "error" | "skipped";
+  reason_code?: string;
+  error_code?: string;
+}
+
+export interface ModelCallTrace {
+  role: ModelRole;
+  provider: string;
+  adapter: "openai_responses" | "openai_compatible";
+  model: string;
+  status: "success" | "error";
+  attempt: number;
+  fallback: boolean;
+  latency_ms: number;
+  usage: {
+    input_tokens?: number | null;
+    output_tokens?: number | null;
+    total_tokens?: number | null;
+  };
+  error_code?: string | null;
+}
+
+export interface ProviderCatalog {
+  providers: Array<{
+    id: string;
+    adapter: "openai_responses" | "openai_compatible";
+    base_url: string;
+    configured: boolean;
+    has_api_key: boolean;
+    requires_api_key: boolean;
+    timeout_seconds: number;
+    max_retries: number;
+  }>;
+  roles: Partial<Record<ModelRole, Array<{
+    provider: string;
+    model: string;
+    priority: number;
+    configured: boolean;
+  }>>>;
+  legacy_mode: boolean;
+}
+
+export interface ProviderProbeResult {
+  provider: string;
+  status: "ok" | "error";
+  latency_ms: number;
+  selected_models: string[];
+  visible_models: string[];
+  error_code?: string | null;
+}
+
+export interface DiagnosisResult {
+  run_id: string;
+  route: { depth: "fast" | "deep"; reason_codes: string[] };
+  variants: Array<{ id: string; query: string; language: string; kind: string }>;
+  answer: {
+    summary: string;
+    claims: Claim[];
+    citations: Citation[];
+    warnings: string[];
+    degraded: boolean;
+  };
+  evidence_graph: { nodes: EvidenceNode[]; edges: EvidenceEdge[] };
+  retrieved_section_ids: string[];
+  retrieval_trace: RetrievalEvent[];
+  planner_trace?: {
+    steps: Array<{ action: string; reason_code: string }>;
+    stopped_reason: string;
+    elapsed_ms: number;
+    retrieval_tokens: number;
+    agent_calls?: number;
+    limit_reached: boolean;
+  } | null;
+  model_trace: ModelCallTrace[];
+  elapsed_ms: number;
+}
+
+export interface DiagnosisInput {
+  question: string;
+  artifacts: { logs: string[]; yaml: string[]; events: string[] };
+  force_depth?: "fast" | "deep";
+  products?: Array<"kubernetes">;
+  product_versions?: string[];
+  model_overrides?: ModelOverrides;
+}

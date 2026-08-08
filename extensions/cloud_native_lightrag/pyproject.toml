@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cloud-native-lightrag-extension"
+version = "0.2.0"
+description = "Auditable cloud-native API extension for the pinned LightRAG server"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+dependencies = [
+  "fastapi>=0.108",
+  "pydantic>=2",
+]
+
+[project.entry-points."lightrag.api_extensions"]
+cloud_native = "cloud_native_lightrag_ext:register"
+
+[tool.setuptools.packages.find]
+where = ["src"]

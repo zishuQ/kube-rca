@@ -1,0 +1,10 @@
+{
+  "documents": 4053,
+  "bytes_original": 33999141,
+  "bytes_normalized": 24636159,
+  "by_product_language_version": {
+    "kubernetes|en|": 2076,
+    "kubernetes|zh-cn|": 1977
+  },
+  "troubleshooting_documents": 2892
+}

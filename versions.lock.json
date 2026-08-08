@@ -1,0 +1,26 @@
+{
+  "lightrag": {
+    "package": "lightrag-hku[api] + ollama (built from vendored source)",
+    "version": "1.5.5",
+    "git_commit": "22ea2d0cbfa2b7002aa118bd0bf1780a69d489bc",
+    "git_tree": "6965eff8e5b461b38920ae107d871375e10e625e",
+    "vendor_sha256": "3f857e80eb6afa800152dff23d8bd373cebe03e173b75c07a4aab23d4b93d845",
+    "source_path": "third_party/LightRAG",
+    "patches": [
+      {
+        "path": "patches/lightrag/0001-api-extension-entrypoints.patch",
+        "sha256": "e7ce6966bd92ec3f2ae45fe5159e4a46ddb6ed0602862374b4a4498ece86d948"
+      },
+      {
+        "path": "patches/lightrag/0002-ollama-qwen-thinking.patch",
+        "sha256": "838b73c0e8b148862e42e436e670241f84c59c9e843178dd0aa89c4ac2685ce4"
+      }
+    ],
+    "extension": {
+      "package": "cloud-native-lightrag-extension",
+      "version": "0.2.0",
+      "path": "extensions/cloud_native_lightrag"
+    },
+    "release_url": "https://github.com/HKUDS/LightRAG/releases/tag/v1.5.5"
+  }
+}

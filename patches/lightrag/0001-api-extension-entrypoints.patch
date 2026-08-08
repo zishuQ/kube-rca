@@ -1,0 +1,89 @@
+From: Cloud Native LightRAG Contributors
+Subject: [PATCH] api: load installed server extensions from entry points
+
+This patch adds one API-server extension seam. It does not change LightRAG's
+chunking, indexing, graph construction, vector search, reranking, or query
+algorithms. Installed packages can register FastAPI routers through the
+`lightrag.api_extensions` entry-point group and receive the already-created
+LightRAG instance plus the upstream authentication dependency.
+
+diff --git a/lightrag/api/extensions.py b/lightrag/api/extensions.py
+new file mode 100644
+--- /dev/null
++++ b/lightrag/api/extensions.py
+@@ -0,0 +1,51 @@
++"""Controlled API extension loading for locally installed packages."""
++
++from importlib.metadata import entry_points
++from typing import Any
++
++from fastapi import FastAPI
++
++from lightrag.api.utils_api import get_combined_auth_dependency
++from lightrag.utils import logger
++
++
++API_EXTENSION_GROUP = "lightrag.api_extensions"
++
++
++def load_api_extensions(
++    *,
++    app: FastAPI,
++    rag: Any,
++    doc_manager: Any,
++    api_key: str | None,
++) -> list[str]:
++    """Load deterministic, installed API extensions.
++
++    Extensions are trusted deployment-time packages. Each entry point must
++    resolve to a synchronous callable accepting keyword-only ``app``, ``rag``,
++    ``doc_manager``, ``api_key``, and ``auth_dependency`` arguments. The
++    upstream authentication dependency is supplied so extensions do not copy
++    or weaken LightRAG's authentication behavior.
++    """
++
++    auth_dependency = get_combined_auth_dependency(api_key)
++    loaded: list[str] = []
++    extensions = sorted(
++        entry_points(group=API_EXTENSION_GROUP), key=lambda item: item.name
++    )
++    for extension in extensions:
++        register = extension.load()
++        if not callable(register):
++            raise TypeError(
++                f"LightRAG API extension {extension.name!r} is not callable"
++            )
++        register(
++            app=app,
++            rag=rag,
++            doc_manager=doc_manager,
++            api_key=api_key,
++            auth_dependency=auth_dependency,
++        )
++        loaded.append(extension.name)
++        logger.info(f"Loaded LightRAG API extension: {extension.name}")
++    return loaded
+diff --git a/lightrag/api/lightrag_server.py b/lightrag/api/lightrag_server.py
+--- a/lightrag/api/lightrag_server.py
++++ b/lightrag/api/lightrag_server.py
+@@ -67,6 +67,7 @@ from lightrag.parser.routing import (
+ from lightrag.parser.external.mineru.cache import MinerUParserOptions
+ from lightrag.api.routers.query_routes import create_query_routes
+ from lightrag.api.routers.graph_routes import create_graph_routes
++from lightrag.api.extensions import load_api_extensions
+ from lightrag.api.routers.ollama_api import OllamaAPI
+ 
+ from lightrag.utils import logger, set_verbose_debug
+@@ -2285,6 +2286,12 @@ def create_app(args):
+     app.include_router(create_document_routes(rag, doc_manager, api_key))
+     app.include_router(create_query_routes(rag, api_key, args.top_k))
+     app.include_router(create_graph_routes(rag, api_key))
++    load_api_extensions(
++        app=app,
++        rag=rag,
++        doc_manager=doc_manager,
++        api_key=api_key,
++    )
+ 
+     # Add Ollama API routes
+     ollama_api = OllamaAPI(rag, top_k=args.top_k, api_key=api_key)

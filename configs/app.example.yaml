@@ -1,0 +1,115 @@
+app_name: Cloud Native LightRAG Diagnoser
+environment: production
+database_path: data/cloud_diag.sqlite3
+terminology_path: configs/terminology.yaml
+cors_origins:
+  - http://localhost:8080
+redact_incident_inputs: true
+persist_incident_inputs: false
+
+lightrag:
+  base_url: http://lightrag:9621
+  timeout_seconds: 10
+  workspace: cloud-native
+  default_mode: mix
+  candidate_limit: 30
+  require_cloud_native_extension: true
+
+# API keys are resolved at runtime and must not be written into this file.
+# Reorder targets to change the primary/fallback policy.
+model_gateway:
+  providers:
+    # OpenAI-compatible relay. Set OPENAI_BASE_URL in .env to your relay's
+    # OpenAI-compatible endpoint; the default is only a safe placeholder.
+    relay:
+      adapter: openai_compatible
+      base_url: https://api.openai.com/v1
+      api_key_env: OPENAI_API_KEY
+      supports_json_mode: true
+      timeout_seconds: 45
+      max_retries: 1
+    deepseek:
+      adapter: openai_compatible
+      base_url: https://api.deepseek.com
+      api_key_env: DEEPSEEK_API_KEY
+      supports_json_mode: true
+      timeout_seconds: 45
+      max_retries: 1
+  roles:
+    answer:
+      targets:
+        - provider: relay
+          model: gpt-5.6-sol
+          max_output_tokens: 2400
+          reasoning_effort: low
+        - provider: relay
+          model: gpt-5.6-terra
+          max_output_tokens: 2400
+          reasoning_effort: low
+        - provider: relay
+          model: gpt-5.6-luna
+          max_output_tokens: 2400
+          reasoning_effort: low
+        - provider: deepseek
+          model: deepseek-v4-flash
+          max_output_tokens: 2400
+    rewrite:
+      targets:
+        - provider: relay
+          model: gpt-5.6-luna
+          max_output_tokens: 800
+          reasoning_effort: none
+        - provider: deepseek
+          model: deepseek-v4-flash
+          max_output_tokens: 800
+    planner:
+      targets:
+        - provider: relay
+          model: gpt-5.6-luna
+          max_output_tokens: 600
+          temperature: 0
+        - provider: deepseek
+          model: deepseek-v4-flash
+          max_output_tokens: 600
+          temperature: 0
+    summary:
+      targets:
+        - provider: relay
+          model: gpt-5.6-terra
+          max_output_tokens: 2400
+          temperature: 0
+# Deprecated 0.2.x compatibility block; ignored when model_gateway has targets.
+llm:
+  base_url: null
+  model: ""
+  timeout_seconds: 30
+  max_output_tokens: 1800
+
+reranker:
+  base_url: null
+  model: BAAI/bge-reranker-v2-m3
+  timeout_seconds: 3
+  top_n: 12
+
+planner:
+  fast_max_steps: 1
+  fast_max_rewrite_calls: 1
+  fast_timeout_ms: 3000
+  fast_retrieval_tokens: 6000
+  deep_max_steps: 4
+  deep_max_rewrite_calls: 2
+  deep_timeout_ms: 12000
+  deep_retrieval_tokens: 12000
+  deep_agent_calls: 3
+  generation_input_tokens: 16000
+  max_variants_per_rewrite: 3
+
+retrieval:
+  bm25_limit: 30
+  fused_limit: 40
+  evidence_limit: 12
+  rrf_k: 60
+  bm25_weight: 1.0
+  lightrag_weight: 1.2
+  alignment_weight: 0.4
+  entity_graph_weight: 0.7

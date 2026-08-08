@@ -1,0 +1,45 @@
+protected_terms:
+  - CrashLoopBackOff
+  - OOMKilled
+  - ReadinessProbe
+  - LivenessProbe
+  - ImagePullBackOff
+  - ErrImagePull
+  - CreateContainerConfigError
+  - FailedScheduling
+  - Evicted
+  - Pending
+  - Running
+  - kubelet
+  - kube-proxy
+  - CoreDNS
+
+aliases:
+  容器反复重启:
+    - CrashLoopBackOff
+    - container restart back-off
+  崩溃循环:
+    - CrashLoopBackOff
+  内存不足:
+    - OOMKilled
+    - memory limit
+  内存被杀:
+    - OOMKilled
+  就绪探针:
+    - ReadinessProbe
+    - readiness probe
+  存活探针:
+    - LivenessProbe
+    - liveness probe
+  镜像拉取失败:
+    - ImagePullBackOff
+    - ErrImagePull
+  调度失败:
+    - FailedScheduling
+  驱逐:
+    - Evicted
+  服务不可用:
+    - Service endpoints readiness
+  启动失败:
+    - container startup failure
+

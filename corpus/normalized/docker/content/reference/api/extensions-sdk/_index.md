@@ -1,0 +1,31 @@
+## Dashboard interfaces
+
+- [Host](https://docs.docker.com/reference/api/extensions-sdk/_index/Host/)
+- [NavigationIntents](https://docs.docker.com/reference/api/extensions-sdk/_index/NavigationIntents/)
+- [Toast](https://docs.docker.com/reference/api/extensions-sdk/_index/Toast/)
+
+## Other interfaces
+
+- [ExecResultV0](https://docs.docker.com/reference/api/extensions-sdk/_index/ExecResultV0/)
+- [RequestConfigV0](https://docs.docker.com/reference/api/extensions-sdk/_index/RequestConfigV0/)
+- [BackendV0](https://docs.docker.com/reference/api/extensions-sdk/_index/BackendV0/)
+- [OpenDialogResult](https://docs.docker.com/reference/api/extensions-sdk/_index/OpenDialogResult/)
+- [Dialog](https://docs.docker.com/reference/api/extensions-sdk/_index/Dialog/)
+- [Docker](https://docs.docker.com/reference/api/extensions-sdk/_index/Docker/)
+- [DockerCommand](https://docs.docker.com/reference/api/extensions-sdk/_index/DockerCommand/)
+- [ExecOptions](https://docs.docker.com/reference/api/extensions-sdk/_index/ExecOptions/)
+- [SpawnOptions](https://docs.docker.com/reference/api/extensions-sdk/_index/SpawnOptions/)
+- [Exec](https://docs.docker.com/reference/api/extensions-sdk/_index/Exec/)
+- [ExecProcess](https://docs.docker.com/reference/api/extensions-sdk/_index/ExecProcess/)
+- [ExecStreamOptions](https://docs.docker.com/reference/api/extensions-sdk/_index/ExecStreamOptions/)
+- [ExecResult](https://docs.docker.com/reference/api/extensions-sdk/_index/ExecResult/)
+- [RawExecResult](https://docs.docker.com/reference/api/extensions-sdk/_index/RawExecResult/)
+- [Extension](https://docs.docker.com/reference/api/extensions-sdk/_index/Extension/)
+- [DesktopUI](https://docs.docker.com/reference/api/extensions-sdk/_index/DesktopUI/)
+- [ExtensionVM](https://docs.docker.com/reference/api/extensions-sdk/_index/ExtensionVM/)
+- [ExtensionHost](https://docs.docker.com/reference/api/extensions-sdk/_index/ExtensionHost/)
+- [ExtensionCli](https://docs.docker.com/reference/api/extensions-sdk/_index/ExtensionCli/)
+- [HttpService](https://docs.docker.com/reference/api/extensions-sdk/_index/HttpService/)
+- [RequestConfig](https://docs.docker.com/reference/api/extensions-sdk/_index/RequestConfig/)
+- [ServiceError](https://docs.docker.com/reference/api/extensions-sdk/_index/ServiceError/)
+- [DockerDesktopClient](https://docs.docker.com/reference/api/extensions-sdk/_index/DockerDesktopClient/)

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Cloud Native Diagnosis Evaluation Case",
+  "type": "object",
+  "required": [
+    "id", "language", "product", "product_versions", "input_type", "question",
+    "gold_evidence", "difficulty"
+  ],
+  "properties": {
+    "id": {"type": "string"},
+    "language": {"enum": ["zh-CN", "en", "mixed"]},
+    "product": {"enum": ["kubernetes"]},
+    "product_versions": {"type": "array", "items": {"type": "string"}},
+    "input_type": {"type": "array", "items": {"type": "string"}},
+    "question": {"type": "string"},
+    "artifacts": {
+      "type": "object",
+      "properties": {
+        "logs": {"type": "array", "items": {"type": "string"}},
+        "yaml": {"type": "array", "items": {"type": "string"}},
+        "events": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "gold_evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["source_id", "section_id", "url", "language", "commit_sha"]
+      }
+    },
+    "gold_claims": {"type": "array", "items": {"type": "string"}},
+    "acceptable_inferences": {"type": "array", "items": {"type": "string"}},
+    "expected_terms": {"type": "array", "items": {"type": "string"}},
+    "difficulty": {"enum": ["single_hop", "multi_hop", "negative", "adversarial"]},
+    "tags": {"type": "array", "items": {"type": "string"}}
+  },
+  "additionalProperties": false
+}

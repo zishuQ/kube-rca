@@ -1,0 +1,5 @@
+停止在 kubelet 和卷控制器中注册 GCE-PD 内嵌插件，
+并启用封装和转换逻辑，将卷操作从 GCE-PD 内嵌插件路由到 PD CSI 插件。
+这需要启用 CSIMigration 和 CSIMigrationGCE 特性标志，并在集群中的所有节点上安装和配置
+PD CSI 插件。该特性标志已被废弃，取而代之的是能防止注册内嵌 GCE PD 插件的
+`InTreePluginGCEUnregister` 特性标志。
