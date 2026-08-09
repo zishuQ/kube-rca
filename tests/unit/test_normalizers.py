@@ -136,6 +136,27 @@ def test_cloud_native_specialized_normalizers() -> None:
     assert text_section.metadata["normalization_version"] == "v1"
 
 
+def test_events_normalizer_accepts_multiple_yaml_documents() -> None:
+    events = DocumentInput(
+        path="events.yaml",
+        kind="events",
+        content=(
+            "reason: BackOff\nmessage: restarting container\n"
+            "involvedObject:\n  kind: Pod\n  name: demo\n"
+            "---\n"
+            "reason: NodeStatus\nmessage: MemoryPressure=False\n"
+            "involvedObject:\n  kind: Node\n  name: worker-1\n"
+        ),
+    )
+
+    sections = default_registry().for_kind("events").normalize(events, context())
+
+    assert [section.title for section in sections] == [
+        "Event BackOff on demo",
+        "Event NodeStatus on worker-1",
+    ]
+
+
 def test_log_windows_preserve_protected_terms() -> None:
     document = DocumentInput(
         path="pod.log",

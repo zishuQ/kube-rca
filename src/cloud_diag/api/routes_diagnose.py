@@ -10,7 +10,7 @@ from fastapi.responses import StreamingResponse
 from cloud_diag.api.deps import get_container, require_api_key
 from cloud_diag.config import ModelRole
 from cloud_diag.container import Container
-from cloud_diag.diagnosis import DiagnosisRequest, DiagnosisResult
+from cloud_diag.diagnosis import DiagnosisRequest, DiagnosisResult, IncidentArtifactError
 from cloud_diag.providers.gateway import ModelGatewayError
 
 router = APIRouter(
@@ -38,8 +38,11 @@ async def diagnose(payload: DiagnosisRequest, request: Request) -> DiagnosisResu
         container.model_gateway.validate_overrides(overrides)
     except ModelGatewayError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    with container.model_gateway.use_overrides(overrides):
-        return await container.diagnosis.diagnose(payload)
+    try:
+        with container.model_gateway.use_overrides(overrides):
+            return await container.diagnosis.diagnose(payload)
+    except IncidentArtifactError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/stream")
@@ -50,8 +53,11 @@ async def diagnose_stream(payload: DiagnosisRequest, request: Request) -> Stream
         container.model_gateway.validate_overrides(overrides)
     except ModelGatewayError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    with container.model_gateway.use_overrides(overrides):
-        run_id = await container.diagnosis.start_stream(payload)
+    try:
+        with container.model_gateway.use_overrides(overrides):
+            run_id = await container.diagnosis.start_stream(payload)
+    except IncidentArtifactError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return StreamingResponse(
         _stream_events(container, run_id, 0),
         media_type="text/event-stream",

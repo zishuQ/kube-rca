@@ -5,7 +5,7 @@ import time
 
 from cloud_diag.planner.actions import PlanAction, PlannerTrace, RetrievalAction
 from cloud_diag.planner.agent import PlannerAgent
-from cloud_diag.planner.budget import BudgetExceeded, PlannerBudget
+from cloud_diag.planner.budget import BudgetExceeded, PlannerBudget, optional_timeout
 from cloud_diag.planner.policy import PlannerPolicy
 from cloud_diag.retrieval.engine import RetrievalEngine
 from cloud_diag.retrieval.models import Candidate, QueryVariant, RetrievalBundle, RetrievalEvent
@@ -37,7 +37,7 @@ class BoundedPlanner:
             if self.agent is not None:
                 try:
                     budget.consume_agent()
-                    async with asyncio.timeout(budget.remaining_seconds):
+                    async with optional_timeout(budget.remaining_seconds):
                         proposed = await self.agent.choose(
                             query, variants, bundles, completed
                         )
@@ -87,7 +87,7 @@ class BoundedPlanner:
                     ][:8]
                     expansion_query = f"{query} {' '.join(graph_terms)}".strip()
                     try:
-                        async with asyncio.timeout(budget.remaining_seconds):
+                        async with optional_timeout(budget.remaining_seconds):
                             expanded = await rewriter.rewrite(
                                 expansion_query, max_variants=3
                             )
@@ -104,7 +104,7 @@ class BoundedPlanner:
                 completed.add(action.action)
                 continue
             try:
-                async with asyncio.timeout(budget.remaining_seconds):
+                async with optional_timeout(budget.remaining_seconds):
                     new_bundles = await self._execute(action, variants, bundles, engine)
             except TimeoutError:
                 stopped_reason = "MAX_ELAPSED"
@@ -126,7 +126,7 @@ class BoundedPlanner:
                 break
 
         try:
-            async with asyncio.timeout(budget.remaining_seconds):
+            async with optional_timeout(budget.remaining_seconds):
                 final = await engine.finalize(query, bundles, degraded=limit_reached)
         except TimeoutError:
             deduplicated: dict[str, Candidate] = {}

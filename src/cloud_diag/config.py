@@ -15,7 +15,7 @@ from cloud_diag.bootstrap import load_env
 class LightRAGSettings(BaseModel):
     base_url: str = "http://lightrag:9621"
     api_key: SecretStr | None = None
-    timeout_seconds: float = Field(default=10.0, gt=0, le=120)
+    timeout_seconds: float | None = Field(default=10.0, gt=0, le=120)
     workspace: str = "cloud-native"
     default_mode: Literal["local", "global", "hybrid", "naive", "mix"] = "mix"
     candidate_limit: int = Field(default=30, ge=1, le=100)
@@ -32,7 +32,7 @@ class LLMSettings(BaseModel):
     base_url: str | None = None
     api_key: SecretStr | None = None
     model: str = ""
-    timeout_seconds: float = Field(default=30.0, gt=0, le=180)
+    timeout_seconds: float | None = Field(default=30.0, gt=0, le=180)
     max_output_tokens: int = Field(default=1800, ge=128, le=8192)
 
     @property
@@ -53,7 +53,7 @@ class ProviderSettings(BaseModel):
     requires_api_key: bool = True
     supports_json_mode: bool = True
     extra_headers: dict[str, str] = Field(default_factory=dict)
-    timeout_seconds: float = Field(default=30.0, gt=0, le=180)
+    timeout_seconds: float | None = Field(default=30.0, gt=0, le=180)
     max_retries: int = Field(default=1, ge=0, le=2)
 
     @field_validator("base_url")
@@ -154,11 +154,11 @@ class RerankerSettings(BaseModel):
 class PlannerSettings(BaseModel):
     fast_max_steps: int = Field(default=1, ge=1, le=2)
     fast_max_rewrite_calls: int = Field(default=1, ge=0, le=2)
-    fast_timeout_ms: int = Field(default=3000, ge=500, le=10000)
+    fast_timeout_ms: int | None = Field(default=3000, ge=500, le=10000)
     fast_retrieval_tokens: int = Field(default=6000, ge=1000, le=16000)
     deep_max_steps: int = Field(default=4, ge=2, le=6)
     deep_max_rewrite_calls: int = Field(default=3, ge=1, le=4)
-    deep_timeout_ms: int = Field(default=30000, ge=2000, le=30000)
+    deep_timeout_ms: int | None = Field(default=30000, ge=2000, le=30000)
     deep_retrieval_tokens: int = Field(default=12000, ge=2000, le=24000)
     deep_agent_calls: int = Field(default=3, ge=0, le=4)
     generation_input_tokens: int = Field(default=16000, ge=2000, le=32000)

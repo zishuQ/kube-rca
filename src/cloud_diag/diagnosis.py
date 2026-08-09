@@ -25,7 +25,7 @@ from cloud_diag.ingest.normalizers import DocumentInput, NormalizationContext, N
 from cloud_diag.ingest.redaction import redact_secrets
 from cloud_diag.planner.actions import PlannerTrace
 from cloud_diag.planner.agentic_graph import DeepAgenticGraph, DeepGraphContext, DeepRAGState
-from cloud_diag.planner.budget import BudgetExceeded, PlannerBudget
+from cloud_diag.planner.budget import BudgetExceeded, PlannerBudget, optional_timeout
 from cloud_diag.planner.events import AgentEventStore
 from cloud_diag.planner.executor import BoundedPlanner
 from cloud_diag.planner.followup import FollowupPlanner
@@ -45,6 +45,10 @@ class IncidentArtifacts(BaseModel):
     logs: list[str] = Field(default_factory=list, max_length=10)
     yaml: list[str] = Field(default_factory=list, max_length=10)
     events: list[str] = Field(default_factory=list, max_length=10)
+
+
+class IncidentArtifactError(ValueError):
+    pass
 
 
 class ModelOverride(BaseModel):
@@ -211,7 +215,7 @@ class DiagnosisService:
         budget = self._budget("fast")
         budget.consume_rewrite()
         try:
-            async with asyncio.timeout(budget.remaining_seconds):
+            async with optional_timeout(budget.remaining_seconds):
                 variants = await self.rewriter.rewrite(
                     retrieval_query, self.settings.planner.max_variants_per_rewrite
                 )
@@ -229,7 +233,7 @@ class DiagnosisService:
         planner_trace: PlannerTrace | None = None
         try:
             try:
-                async with asyncio.timeout(budget.remaining_seconds):
+                async with optional_timeout(budget.remaining_seconds):
                     bundle = await self.retrieval.fast_search(retrieval_query, variants)
             except TimeoutError:
                 bundle = RetrievalBundle(candidates=[], degraded=True)
@@ -637,15 +641,20 @@ class DiagnosisService:
             )
             safe_document = document.model_copy(update={"content": content})
             normalizer = self.normalizers.for_kind(safe_document.kind)
-            sections = normalizer.normalize(
-                safe_document,
-                NormalizationContext(
-                    product="other",
-                    language="mixed",
-                    product_version="incident",
-                    document_path=safe_document.path,
-                ),
-            )
+            try:
+                sections = normalizer.normalize(
+                    safe_document,
+                    NormalizationContext(
+                        product="other",
+                        language="mixed",
+                        product_version="incident",
+                        document_path=safe_document.path,
+                    ),
+                )
+            except ValueError as exc:
+                raise IncidentArtifactError(
+                    f"Invalid {safe_document.kind} attachment: {safe_document.path}"
+                ) from exc
             for section in sections[:20]:
                 section_id = stable_id(
                     "incident", run_id, safe_document.path, section.anchor, length=32

@@ -34,7 +34,7 @@ class ProviderSummary(BaseModel):
     configured: bool
     has_api_key: bool
     requires_api_key: bool
-    timeout_seconds: float
+    timeout_seconds: float | None
     max_retries: int
 
 

@@ -526,7 +526,13 @@ p { line-height: 1.65; }
   background: var(--surface-soft);
   font-size: 0.66rem;
 }
-.claims { display: grid; gap: 10px; margin-top: 21px; }
+.diagnosis-sections { display: grid; gap: 24px; margin-top: 24px; }
+.diagnosis-section > h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; color: var(--text-soft); font-size: 0.82rem; }
+.diagnosis-section > h3 svg { color: var(--accent); }
+.diagnosis-section > h3 small { min-width: 20px; padding: 2px 6px; border-radius: 6px; color: var(--muted); background: var(--surface-soft); font-size: 0.62rem; text-align: center; }
+.diagnosis-section--action > h3 svg { color: var(--blue); }
+.diagnosis-section--risk > h3 svg { color: var(--amber); }
+.claims { display: grid; gap: 10px; }
 .claim { position: relative; padding: 14px 15px 14px 17px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 9px; background: var(--surface-soft); }
 .claim--inference { border-left-color: var(--blue); }
 .claim--speculation { border-left-color: var(--amber); background: color-mix(in srgb, var(--amber) 5%, var(--surface-soft)); }
@@ -559,7 +565,35 @@ p { line-height: 1.65; }
 .unverified { color: var(--amber) !important; }
 .empty-state { color: var(--muted); font-size: 0.8rem; }
 
-.evidence-graph { width: 100%; height: 560px; border: 1px solid var(--border); border-radius: 11px; background: var(--graph-bg); }
+.graph-workbench { min-width: 0; }
+.graph-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.graph-view-switch { display: inline-flex; gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-soft); }
+.graph-view-switch button { display: inline-flex; align-items: center; gap: 6px; min-height: 31px; padding: 0 9px; border: 0; border-radius: 5px; color: var(--muted); background: transparent; font-size: 0.68rem; cursor: pointer; }
+.graph-view-switch button:hover { color: var(--text-soft); }
+.graph-view-switch button.active { color: var(--text); background: var(--surface-raised); }
+.graph-view-switch button.active svg { color: var(--accent); }
+.graph-count { color: var(--muted); font-size: 0.66rem; white-space: nowrap; }
+.graph-content { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--graph-bg); }
+.graph-content.has-detail { grid-template-columns: minmax(0, 1fr) 250px; }
+.graph-stage { position: relative; min-width: 0; }
+.evidence-graph { width: 100%; height: 640px; background: var(--graph-bg); }
+.graph-label-layer { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.graph-node-label { position: absolute; display: grid; place-items: center; padding: 7px 9px; transform: translate(-50%, -50%); color: #f2f6f4; font-size: 0.7rem; font-weight: 650; line-height: 1.25; text-align: center; }
+.graph-node-label > span { display: -webkit-box; overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.graph-node-label.is-selected { text-decoration: underline; text-decoration-color: rgba(255, 255, 255, 0.7); text-underline-offset: 3px; }
+.graph-edge-label { position: absolute; padding: 2px 4px; transform: translate(-50%, -50%); border-radius: 3px; color: #aebbb6; background: rgba(16, 23, 20, 0.9); font-size: 0.54rem; line-height: 1; white-space: nowrap; }
+.graph-controls { position: absolute; top: 10px; right: 10px; display: grid; gap: 4px; padding: 4px; border: 1px solid var(--border); border-radius: 7px; background: color-mix(in srgb, var(--surface) 90%, transparent); }
+.graph-controls button { width: 30px; height: 30px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 5px; color: var(--muted-strong); background: transparent; cursor: pointer; }
+.graph-controls button:hover { color: var(--text); background: var(--surface-raised); }
+.graph-detail { min-width: 0; max-height: 560px; padding: 18px; border-left: 1px solid var(--border); overflow: auto; background: var(--surface-soft); }
+.graph-detail > span { color: var(--accent); font-size: 0.62rem; font-weight: 750; }
+.graph-detail h3 { margin: 7px 0 14px; color: var(--text-soft); font-size: 0.9rem; line-height: 1.45; overflow-wrap: anywhere; }
+.graph-detail p { max-height: 240px; margin: 0 0 14px; color: var(--muted-strong); font-size: 0.72rem; line-height: 1.55; overflow: auto; white-space: pre-wrap; }
+.graph-detail > a { display: inline-block; margin-bottom: 14px; color: var(--accent); font-size: 0.7rem; }
+.graph-detail dl { display: grid; gap: 9px; margin: 0; }
+.graph-detail dl div { min-width: 0; }
+.graph-detail dt { color: var(--muted); font-size: 0.58rem; text-transform: uppercase; }
+.graph-detail dd { margin: 2px 0 0; color: var(--text-soft); font-size: 0.68rem; overflow-wrap: anywhere; }
 .trace { min-width: 0; overflow-x: auto; }
 .trace-summary { justify-content: flex-start; flex-wrap: wrap; }
 .trace table { width: 100%; min-width: 620px; margin: 16px 0; border-collapse: collapse; color: var(--text-soft); font-size: 0.74rem; }
@@ -676,7 +710,10 @@ button:focus-visible, a:focus-visible, textarea:focus-visible, input:focus-visib
   .run-meta { justify-content: flex-start; }
   .evidence-card, .follow-up { margin-left: 39px; }
   .evidence-card { padding: 15px; }
-  .evidence-graph { height: 430px; }
+  .evidence-graph { height: 920px; }
+  .evidence-graph--entities { height: 1240px; }
+  .graph-node-label { padding: 5px 3px; font-size: 0.64rem; }
+  .graph-edge-label { display: none; }
 }
 
 @media (max-width: 520px) {
@@ -757,6 +794,7 @@ button:focus-visible, a:focus-visible, textarea:focus-visible, input:focus-visib
 .result-card { margin-top: 7px; padding: 4px 0 0; border: 0; background: transparent; }
 .result-header h2 { font-size: 1.12rem; font-weight: 600; }
 .run-meta span, .claim__heading span, .citation__meta span, .trace-summary span, .evidence-count { border: 0; background: var(--surface-soft); }
+.diagnosis-sections { gap: 20px; }
 .claims { gap: 8px; }
 .claim { border-color: var(--border); border-left-width: 2px; background: color-mix(in srgb, var(--surface-soft) 82%, transparent); }
 .evidence-card { margin: 38px 0 0 47px; padding: 19px; border-radius: 14px; }
@@ -791,6 +829,11 @@ button:focus-visible, a:focus-visible, textarea:focus-visible, input:focus-visib
   .model-button span { display: none; }
   .model-button { width: 36px; justify-content: center; padding: 0; }
   .conversation { width: min(100% - 28px, 920px); }
+  .graph-toolbar { align-items: flex-start; flex-direction: column; }
+  .graph-view-switch { width: 100%; overflow-x: auto; }
+  .graph-view-switch button { flex: 1; justify-content: center; white-space: nowrap; }
+  .graph-content.has-detail { grid-template-columns: minmax(0, 1fr); }
+  .graph-detail { max-height: 300px; border-top: 1px solid var(--border); border-left: 0; }
 }
 
 @media (max-width: 520px) {

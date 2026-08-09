@@ -74,6 +74,27 @@ async def test_planner_uses_only_allowlisted_actions_and_hard_step_limit() -> No
     assert result.degraded is True
 
 
+async def test_planner_can_disable_wall_clock_budget() -> None:
+    budget = PlannerBudget(
+        max_steps=1,
+        max_rewrite_calls=1,
+        max_elapsed_ms=None,
+        max_retrieval_tokens=1000,
+    )
+    variant = QueryVariant(id="qv", query="OOMKilled", language="en", kind="original")
+
+    result, trace = await BoundedPlanner(PlannerPolicy()).run(
+        variant.query,
+        [variant],
+        FakeEngine(),  # type: ignore[arg-type]
+        budget,
+    )
+
+    assert budget.remaining_seconds is None
+    assert trace.stopped_reason == "MAX_STEPS"
+    assert result.candidates
+
+
 async def test_deep_planner_consumes_at_most_one_additional_rewrite() -> None:
     budget = PlannerBudget(
         max_steps=4,

@@ -14,16 +14,22 @@ class EventsNormalizer(BaseNormalizer):
     def normalize(
         self, document: DocumentInput, context: NormalizationContext
     ) -> list[NormalizedSection]:
-        parsed = yaml.safe_load(document.content)
-        items: list[Any]
-        if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
-            items = parsed["items"]
-        elif isinstance(parsed, list):
-            items = parsed
-        elif isinstance(parsed, dict):
-            items = [parsed]
-        else:
-            raise ValueError("Events input must be an Event, EventList or array")
+        try:
+            documents = list(yaml.safe_load_all(document.content))
+        except yaml.YAMLError as exc:
+            raise ValueError("Events input is not valid YAML") from exc
+        items: list[Any] = []
+        for parsed in documents:
+            if parsed is None:
+                continue
+            if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+                items.extend(parsed["items"])
+            elif isinstance(parsed, list):
+                items.extend(parsed)
+            elif isinstance(parsed, dict):
+                items.append(parsed)
+            else:
+                raise ValueError("Events input must be an Event, EventList or array")
         sections: list[NormalizedSection] = []
         for index, item in enumerate(items[:1000]):
             if not isinstance(item, dict):

@@ -137,8 +137,21 @@ def _parse_json_object(value: str) -> dict[str, Any]:
         text = "\n".join(lines[1:-1]).strip()
     try:
         payload = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ProviderError("INVALID_JSON", retryable=False) from exc
+    except json.JSONDecodeError as original_error:
+        decoder = json.JSONDecoder()
+        payload = None
+        for index, character in enumerate(text):
+            if character != "{":
+                continue
+            try:
+                candidate, _ = decoder.raw_decode(text[index:])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(candidate, dict):
+                payload = candidate
+                break
+        if payload is None:
+            raise ProviderError("INVALID_JSON", retryable=False) from original_error
     if not isinstance(payload, dict):
         raise ProviderError("INVALID_JSON", retryable=False)
     return payload

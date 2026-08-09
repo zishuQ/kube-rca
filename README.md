@@ -388,7 +388,7 @@ curl -X POST http://localhost:8000/api/v1/diagnoses \
   }'
 ```
 
-`force_depth` 可设为 `fast` 或 `deep`，默认由路由器决定。Deep Graph 默认限制为 3 个检索轮次、3 次 Planner/Grader 控制调用、1 次引用纠错、30 秒 active runtime 和 12K 检索 Token；服务停机及等待客户端重新提交附件的时间不计入 active runtime。
+`force_depth` 可设为 `fast` 或 `deep`，默认由路由器决定。当前基线配置将 Fast/Deep 的墙钟预算设为 `null`，但 Deep Graph 仍限制为 3 个检索轮次、3 次 Planner/Grader 控制调用、1 次引用纠错和 12K 检索 Token。`fast_timeout_ms`、`deep_timeout_ms`、LightRAG 及 Provider 的 `timeout_seconds` 均可恢复为正数，以启用生产环境截止时间。
 
 节点级流式诊断使用 `POST /api/v1/diagnoses/stream`。响应是 SSE，`X-Agent-Run-ID`
 提供运行 ID；`GET /api/v1/diagnosis-runs/{run_id}/events` 按 `Last-Event-ID` 重放事件，

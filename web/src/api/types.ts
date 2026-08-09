@@ -85,7 +85,7 @@ export interface ProviderCatalog {
     configured: boolean;
     has_api_key: boolean;
     requires_api_key: boolean;
-    timeout_seconds: number;
+    timeout_seconds: number | null;
     max_retries: number;
   }>;
   roles: Partial<Record<ModelRole, Array<{

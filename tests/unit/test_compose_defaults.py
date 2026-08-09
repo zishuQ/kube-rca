@@ -16,3 +16,7 @@ def test_lightrag_compose_defaults_are_safe_and_supported() -> None:
     assert "LIGHTRAG_BASE_URL: ${LIGHTRAG_BASE_URL:-http://lightrag:9621}" in compose
     assert "LIGHTRAG_VECTOR_STORAGE: ${LIGHTRAG_VECTOR_STORAGE:-FaissVectorDBStorage}" in compose
     assert "LIGHTRAG_VECTOR_STORAGE=FaissVectorDBStorage" in env_example
+
+    nginx = (root / "web" / "nginx.conf").read_text(encoding="utf-8")
+    assert "proxy_buffering off" in nginx
+    assert "proxy_read_timeout 1h" in nginx

@@ -1,3 +1,5 @@
+import { Crosshair, ListChecks, SearchCheck, ShieldAlert } from "lucide-react";
+
 import type { Claim, Citation, DiagnosisResult } from "../api/types";
 
 function statusLabel(claim: Claim): string {
@@ -9,6 +11,13 @@ function statusLabel(claim: Claim): string {
 interface Props {
   result: DiagnosisResult;
 }
+
+const sections = [
+  { category: "root_cause", label: "根因判断", icon: Crosshair },
+  { category: "action", label: "处理方案", icon: ListChecks },
+  { category: "observation", label: "现象依据", icon: SearchCheck },
+  { category: "risk", label: "风险与验证", icon: ShieldAlert }
+] as const;
 
 export function DiagnosisView({ result }: Props) {
   const citations = new Map<string, Citation>(result.answer.citations.map((item) => [item.id, item]));
@@ -25,24 +34,35 @@ export function DiagnosisView({ result }: Props) {
         </div>
       </header>
 
-      <div className="claims">
-        {result.answer.claims.map((claim) => (
-          <article className={`claim claim--${claim.status}`} key={claim.id}>
-            <div className="claim__heading">
-              <span>{claim.category}</span>
-              <span>{statusLabel(claim)} · {Math.round(claim.confidence * 100)}%</span>
-            </div>
-            <p>{claim.text}</p>
-            <div className="claim__citations">
-              {claim.citation_ids.map((id) => {
-                const citation = citations.get(id);
-                return citation ? (
-                  <a href={`#${id}`} key={id}>证据：{citation.title}</a>
-                ) : null;
-              })}
-            </div>
-          </article>
-        ))}
+      <div className="diagnosis-sections">
+        {sections.map(({ category, label, icon: Icon }) => {
+          const claims = result.answer.claims.filter((claim) => claim.category === category);
+          if (!claims.length) return null;
+          return (
+            <section className={`diagnosis-section diagnosis-section--${category}`} key={category}>
+              <h3><Icon size={16} aria-hidden="true" /><span>{label}</span><small>{claims.length}</small></h3>
+              <div className="claims">
+                {claims.map((claim) => (
+                  <article className={`claim claim--${claim.status}`} key={claim.id}>
+                    <div className="claim__heading">
+                      <span>{statusLabel(claim)}</span>
+                      <span>{Math.round(claim.confidence * 100)}%</span>
+                    </div>
+                    <p>{claim.text}</p>
+                    <div className="claim__citations">
+                      {claim.citation_ids.map((id) => {
+                        const citation = citations.get(id);
+                        return citation ? (
+                          <a href={`#${id}`} key={id}>证据：{citation.title}</a>
+                        ) : null;
+                      })}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </section>
+          );
+        })}
       </div>
       {result.answer.warnings.length > 0 && (
         <details className="warnings">
@@ -53,4 +73,3 @@ export function DiagnosisView({ result }: Props) {
     </section>
   );
 }
-

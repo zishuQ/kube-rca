@@ -26,6 +26,7 @@ def test_provider_catalog_is_redacted_and_protected(tmp_path: Path) -> None:
                     adapter="openai_responses",
                     base_url="https://api.openai.com/v1",
                     api_key="provider-secret",
+                    timeout_seconds=None,
                 )
             },
             roles={
@@ -43,4 +44,5 @@ def test_provider_catalog_is_redacted_and_protected(tmp_path: Path) -> None:
     assert unauthorized.status_code == 401
     assert response.status_code == 200
     assert response.json()["providers"][0]["has_api_key"] is True
+    assert response.json()["providers"][0]["timeout_seconds"] is None
     assert "provider-secret" not in response.text

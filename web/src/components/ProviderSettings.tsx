@@ -115,7 +115,7 @@ export function ProviderSettings({ open, onClose, selectedModels, onSelectedMode
                       <code>{provider.base_url}</code>
                       <div className="provider-card__meta">
                         <span><KeyRound size={13} />{provider.has_api_key ? "密钥已注入" : "未注入密钥"}</span>
-                        <span>{provider.timeout_seconds}s · 重试 {provider.max_retries}</span>
+                        <span>{provider.timeout_seconds === null ? "不限时" : `${provider.timeout_seconds}s`} · 重试 {provider.max_retries}</span>
                       </div>
                       <div className="provider-card__actions">
                         <button type="button" disabled={!provider.configured || testing === provider.id} onClick={() => void probe(provider.id)}>

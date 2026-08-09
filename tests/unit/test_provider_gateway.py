@@ -11,6 +11,7 @@ from cloud_diag.config import (
     ModelTarget,
     ProviderSettings,
 )
+from cloud_diag.providers.adapters import _parse_json_object
 from cloud_diag.providers.gateway import ModelGateway, ModelGatewayError
 from cloud_diag.providers.tracing import capture_model_calls
 
@@ -205,3 +206,10 @@ def test_gateway_config_rejects_unknown_provider_and_credential_url() -> None:
         )
     with pytest.raises(ValueError, match="cannot contain credentials"):
         ProviderSettings(base_url="https://user:password@example.com/v1")
+
+
+def test_json_parser_recovers_object_from_reasoning_wrapper() -> None:
+    payload = _parse_json_object(
+        '<think>internal text</think>\n```json\n{"claims":[{"text":"ok"}]}\n```'
+    )
+    assert payload == {"claims": [{"text": "ok"}]}

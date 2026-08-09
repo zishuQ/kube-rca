@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import operator
 import time
@@ -17,7 +16,7 @@ from cloud_diag.answer.evidence_graph import EvidenceGraphBuilder
 from cloud_diag.answer.models import DiagnosticAnswer, EvidenceGraph
 from cloud_diag.config import AgenticRAGSettings, PlannerSettings
 from cloud_diag.planner.actions import PlanAction, PlannerTrace, RetrievalAction
-from cloud_diag.planner.budget import estimate_tokens
+from cloud_diag.planner.budget import estimate_tokens, optional_timeout
 from cloud_diag.planner.events import AgentEventStore
 from cloud_diag.planner.followup import FollowupAction, FollowupDecision, FollowupPlanner
 from cloud_diag.planner.grader import EvidenceGrade, EvidenceGrader
@@ -121,7 +120,7 @@ class _BranchState(TypedDict):
     action: str
     variant: dict[str, Any] | None
     candidate_refs: list[dict[str, Any]]
-    remaining_ms: int
+    remaining_ms: int | None
 
 
 StartRun = Callable[[str, str, dict[str, Any], list[QueryVariant], dict[str, Any]], None]
@@ -314,7 +313,7 @@ class DeepAgenticGraph:
             state.get("candidate_refs", []), runtime.context["incident_candidates"]
         )
         try:
-            async with asyncio.timeout(max(0.001, state["remaining_ms"] / 1000)):
+            async with optional_timeout(self._seconds(state["remaining_ms"])):
                 if action == RetrievalAction.SEARCH_BM25 and variant is not None:
                     bundle = await self.retrieval.search_bm25(variant)
                 elif action in {
@@ -490,7 +489,7 @@ class DeepAgenticGraph:
         )
         allow_llm = int(state.get("control_calls", 0)) < self.settings.max_control_calls
         try:
-            async with asyncio.timeout(max(0.001, self._remaining_ms(state) / 1000)):
+            async with optional_timeout(self._remaining_seconds(state)):
                 grade = await self.grader.assess(
                     state["question"], candidates, allow_llm=allow_llm
                 )
@@ -522,9 +521,13 @@ class DeepAgenticGraph:
 
     def _route_after_assessment(self, state: DeepRAGState) -> Literal["followup", "fuse"]:
         grade = EvidenceGrade.model_validate(state["evidence_grade"])
+        timeout_ms = self.planner_settings.deep_timeout_ms
         budget_exhausted = (
             state["retrieval_round"] >= self.settings.max_retrieval_rounds
-            or int(state.get("active_elapsed_ms", 0)) >= self.planner_settings.deep_timeout_ms
+            or (
+                timeout_ms is not None
+                and int(state.get("active_elapsed_ms", 0)) >= timeout_ms
+            )
             or bool(state.get("stop_reason"))
             or (
                 state["retrieval_round"] > 1
@@ -543,7 +546,7 @@ class DeepAgenticGraph:
         )
         allow_llm = int(state.get("control_calls", 0)) < self.settings.max_control_calls
         try:
-            async with asyncio.timeout(max(0.001, self._remaining_ms(state) / 1000)):
+            async with optional_timeout(self._remaining_seconds(state)):
                 decision = await self.followup_planner.choose(
                     state["question"],
                     grade,
@@ -662,9 +665,8 @@ class DeepAgenticGraph:
     ) -> dict[str, Any]:
         started = time.monotonic()
         bundles = self._hydrate_batches(state, runtime.context["incident_candidates"])
-        remaining = self._remaining_ms(state)
         try:
-            async with asyncio.timeout(max(0.001, remaining / 1000)):
+            async with optional_timeout(self._remaining_seconds(state)):
                 bundle = await self.retrieval.finalize(
                     state["retrieval_query"], bundles, degraded=bool(state.get("degraded"))
                 )
@@ -698,7 +700,7 @@ class DeepAgenticGraph:
         started = time.monotonic()
         candidates = self._answer_candidates(state, runtime.context)
         try:
-            async with asyncio.timeout(max(0.001, self._remaining_ms(state) / 1000)):
+            async with optional_timeout(self._remaining_seconds(state)):
                 answer = await self.composer.compose(
                     state["run_id"],
                     state["question"],
@@ -742,10 +744,11 @@ class DeepAgenticGraph:
             claim.major and (claim.status == "speculation" or not claim.citation_ids)
             for claim in answer.claims
         )
+        remaining_ms = self._remaining_ms(state)
         has_budget = (
             int(state.get("repair_count", 0)) < self.settings.max_answer_repairs
             and state["retrieval_round"] < self.settings.max_retrieval_rounds
-            and self._remaining_ms(state) > 1
+            and (remaining_ms is None or remaining_ms > 1)
         )
         return "repair" if needs_repair and has_budget else "finish"
 
@@ -869,7 +872,7 @@ class DeepAgenticGraph:
         self, state: DeepRAGState, query: str
     ) -> list[QueryVariant]:
         try:
-            async with asyncio.timeout(max(0.001, self._remaining_ms(state) / 1000)):
+            async with optional_timeout(self._remaining_seconds(state)):
                 return await self.rewriter.rewrite(
                     query, self.planner_settings.max_variants_per_rewrite
                 )
@@ -955,12 +958,21 @@ class DeepAgenticGraph:
             limit_reached=grade.verdict != "sufficient",
         )
 
-    def _remaining_ms(self, state: DeepRAGState) -> int:
+    def _remaining_ms(self, state: DeepRAGState) -> int | None:
+        timeout_ms = self.planner_settings.deep_timeout_ms
+        if timeout_ms is None:
+            return None
         return max(
             1,
-            self.planner_settings.deep_timeout_ms
-            - int(state.get("active_elapsed_ms", 0)),
+            timeout_ms - int(state.get("active_elapsed_ms", 0)),
         )
+
+    def _remaining_seconds(self, state: DeepRAGState) -> float | None:
+        return self._seconds(self._remaining_ms(state))
+
+    @staticmethod
+    def _seconds(milliseconds: int | None) -> float | None:
+        return None if milliseconds is None else max(0.001, milliseconds / 1000)
 
     @staticmethod
     def _elapsed(started: float) -> int:

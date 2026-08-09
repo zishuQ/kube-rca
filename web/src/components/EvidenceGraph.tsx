@@ -1,5 +1,6 @@
-import type { Core, ElementDefinition } from "cytoscape";
-import { useEffect, useRef } from "react";
+import type { Core, EdgeSingular, ElementDefinition, NodeSingular } from "cytoscape";
+import { Focus, Network, Route, Search, ZoomIn, ZoomOut } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { EvidenceEdge, EvidenceNode } from "../api/types";
 
@@ -8,82 +9,549 @@ interface Props {
   edges: EvidenceEdge[];
 }
 
+type GraphView = "conclusion" | "retrieval" | "entities";
+
+interface RenderedNodeLabel {
+  id: string;
+  label: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+interface RenderedEdgeLabel {
+  id: string;
+  label: string;
+  left: number;
+  top: number;
+}
+
 const colors: Record<EvidenceNode["node_type"], string> = {
-  query: "#43d39e",
-  plan: "#e6b35a",
-  symptom: "#f4a261",
-  claim: "#36a3ff",
-  evidence: "#8b7cf6",
-  source: "#71827a",
-  entity: "#d66fe2"
+  query: "#2fbf8f",
+  plan: "#d59b3d",
+  symptom: "#e87d50",
+  claim: "#278dde",
+  evidence: "#7767d8",
+  source: "#60736a",
+  entity: "#c05bc9"
 };
+
+const views = [
+  { id: "conclusion", label: "结论链", icon: Search },
+  { id: "retrieval", label: "检索过程", icon: Route },
+  { id: "entities", label: "实体关系", icon: Network }
+] as const;
+
+const entityEdges = new Set([
+  "ABOUT",
+  "RESOURCE_IS_KIND",
+  "RESOURCE_IN_NAMESPACE",
+  "RESOURCE_HAS_CONFIGURATION",
+  "ERROR_AFFECTS_RESOURCE",
+  "COMMAND_OPERATES_ON_KIND"
+]);
 
 export function EvidenceGraph({ nodes, edges }: Props) {
   const element = useRef<HTMLDivElement>(null);
   const instance = useRef<Core | null>(null);
+  const [view, setView] = useState<GraphView>("conclusion");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [nodeLabels, setNodeLabels] = useState<RenderedNodeLabel[]>([]);
+  const [edgeLabels, setEdgeLabels] = useState<RenderedEdgeLabel[]>([]);
+
+  const graph = useMemo(() => filterGraph(nodes, edges, view), [nodes, edges, view]);
+  const selectedNode = graph.nodes.find((node) => node.id === selectedId) ?? null;
 
   useEffect(() => {
-    if (!nodes.length || !element.current) return;
+    setSelectedId(null);
+  }, [view]);
+
+  useEffect(() => {
+    if (!graph.nodes.length || !element.current) return;
     let cancelled = false;
+    let overlayFrame: number | null = null;
+    const compact = element.current.clientWidth < 540;
+    const positions = layeredPositions(graph.nodes, graph.edges, view, compact);
     const elements: ElementDefinition[] = [
-      ...nodes.map((node) => ({
-        data: { id: node.id, label: node.label, nodeType: node.node_type, ...node.data }
+      ...graph.nodes.map((node) => ({
+        data: {
+          id: node.id,
+          label: graphLabel(node),
+          fullLabel: node.label,
+          nodeType: node.node_type,
+          ...node.data
+        },
+        position: positions.get(node.id)
       })),
-      ...edges.map((edge) => ({
-        data: { id: edge.id, source: edge.source, target: edge.target, label: edge.edge_type }
+      ...graph.edges.map((edge) => ({
+        data: {
+          id: edge.id,
+          source: edge.source,
+          target: edge.target,
+          label: edge.edge_type
+        }
       }))
     ];
+
     async function mountGraph() {
       const { default: cytoscape } = await import("cytoscape");
       if (cancelled || !element.current) return;
       instance.current?.destroy();
-      instance.current = cytoscape({
+      const layout = view === "entities" && !compact
+        ? { name: "cose", animate: false, fit: true, padding: compact ? 24 : 36, nodeRepulsion: 11_000 }
+        : { name: "preset", fit: true, padding: compact ? 24 : 36 };
+      const next = cytoscape({
         container: element.current,
         elements,
+        minZoom: 0.35,
+        maxZoom: 2.5,
+        wheelSensitivity: 0.18,
         style: [
-        {
-          selector: "node",
-          style: {
-            "background-color": (item) => colors[item.data("nodeType") as EvidenceNode["node_type"]],
-            label: "data(label)",
-            color: "#dce7e2",
-            "font-size": 10,
-            "text-wrap": "ellipsis",
-            "text-max-width": "120px",
-            "text-valign": "bottom",
-            "text-margin-y": 8,
-            width: 28,
-            height: 28
+          {
+            selector: "node",
+            style: {
+              "background-color": (item) => colors[item.data("nodeType") as EvidenceNode["node_type"]],
+              "border-color": "#dce7e2",
+              "border-opacity": 0.16,
+              "border-width": 1,
+              label: "",
+              color: "#e8f0ed",
+              "font-size": 11,
+              "font-weight": 600,
+              "text-wrap": "wrap",
+              "text-max-width": "184px",
+              "text-valign": "center",
+              "text-halign": "center",
+              width: (item: NodeSingular) => ["claim", "plan"].includes(item.data("nodeType")) ? 210 : compact ? 150 : 174,
+              height: (item: NodeSingular) => ["claim", "plan"].includes(item.data("nodeType")) ? 72 : 58,
+              shape: "roundrectangle"
+            }
+          },
+          {
+            selector: "node:selected",
+            style: {
+              "border-color": "#ffffff",
+              "border-opacity": 0.8,
+              "border-width": 2
+            }
+          },
+          {
+            selector: "edge",
+            style: {
+              width: 1.5,
+              "line-color": "#61716a",
+              "target-arrow-color": "#61716a",
+              "target-arrow-shape": "triangle",
+              "arrow-scale": 0.8,
+              "curve-style": "bezier",
+              label: "",
+              "font-size": 9,
+              color: "#95a39d",
+              "text-background-color": "#101714",
+              "text-background-opacity": 0.82,
+              "text-background-padding": "2px"
+            }
           }
-        },
-        {
-          selector: "edge",
-          style: {
-            width: 1.4,
-            "line-color": "#65736d",
-            "target-arrow-color": "#65736d",
-            "target-arrow-shape": "triangle",
-            "curve-style": "bezier",
-            label: "data(label)",
-            "font-size": 8,
-            color: "#a9b5b0"
-          }
-        }
         ],
-        layout: { name: "cose", animate: false, fit: true, padding: 24 }
+        layout
       });
+      next.on("tap", "node", (event) => setSelectedId(event.target.id()));
+      next.on("tap", (event) => {
+        if (event.target === next) setSelectedId(null);
+      });
+      const syncOverlays = () => {
+        overlayFrame = null;
+        if (cancelled) return;
+        setNodeLabels(next.nodes().map((node) => {
+          const position = node.renderedPosition();
+          const box = node.renderedBoundingBox({ includeLabels: false, includeOverlays: false });
+          return {
+            id: node.id(),
+            label: String(node.data("label")),
+            left: position.x,
+            top: position.y,
+            width: box.w,
+            height: box.h
+          };
+        }));
+        setEdgeLabels(view === "entities" ? [] : next.edges().map((edge: EdgeSingular) => {
+          const source = edge.source().renderedPosition();
+          const target = edge.target().renderedPosition();
+          return {
+            id: edge.id(),
+            label: edgeLabel(String(edge.data("label"))),
+            left: (source.x + target.x) / 2,
+            top: (source.y + target.y) / 2
+          };
+        }));
+      };
+      const scheduleOverlaySync = () => {
+        if (overlayFrame !== null) return;
+        overlayFrame = window.requestAnimationFrame(syncOverlays);
+      };
+      next.on("pan zoom resize position", scheduleOverlaySync);
+      scheduleOverlaySync();
+      instance.current = next;
     }
+
     void mountGraph();
     return () => {
       cancelled = true;
+      if (overlayFrame !== null) window.cancelAnimationFrame(overlayFrame);
+      setNodeLabels([]);
+      setEdgeLabels([]);
       instance.current?.destroy();
       instance.current = null;
     };
-  }, [nodes, edges]);
+  }, [graph, view]);
 
   if (!nodes.length) {
     return <p className="empty-state">当前结果没有可展示的证据关系。</p>;
   }
 
-  return <div className="evidence-graph" ref={element} role="img" aria-label="证据关系图" />;
+  return (
+    <div className="graph-workbench">
+      <header className="graph-toolbar">
+        <div className="graph-view-switch" role="tablist" aria-label="证据图视图">
+          {views.map(({ id, label, icon: Icon }) => (
+            <button
+              className={view === id ? "active" : ""}
+              type="button"
+              role="tab"
+              aria-selected={view === id}
+              key={id}
+              onClick={() => setView(id)}
+            >
+              <Icon size={14} aria-hidden="true" />{label}
+            </button>
+          ))}
+        </div>
+        <span className="graph-count">{graph.nodes.length} 节点 · {graph.edges.length} 关系</span>
+      </header>
+
+      <div className={`graph-content${selectedNode ? " has-detail" : ""}`}>
+        <div className="graph-stage">
+          <div className={`evidence-graph evidence-graph--${view}`} ref={element} role="img" aria-label="证据关系图" />
+          <div className="graph-label-layer" aria-hidden="true">
+            {edgeLabels.map((edge) => (
+              <span
+                className="graph-edge-label"
+                key={edge.id}
+                style={{ left: edge.left, top: edge.top }}
+              >{edge.label}</span>
+            ))}
+            {nodeLabels.map((node) => (
+              <span
+                className={`graph-node-label${selectedId === node.id ? " is-selected" : ""}`}
+                key={node.id}
+                style={{
+                  left: node.left,
+                  top: node.top,
+                  width: node.width,
+                  height: node.height
+                }}
+              ><span>{node.label}</span></span>
+            ))}
+          </div>
+          <div className="graph-controls" aria-label="图形缩放工具">
+            <button type="button" title="放大" onClick={() => instance.current?.zoom(instance.current.zoom() * 1.2)}><ZoomIn size={16} /></button>
+            <button type="button" title="缩小" onClick={() => instance.current?.zoom(instance.current.zoom() / 1.2)}><ZoomOut size={16} /></button>
+            <button type="button" title="适配画布" onClick={() => instance.current?.fit(undefined, 36)}><Focus size={16} /></button>
+          </div>
+        </div>
+
+        {selectedNode && (
+          <aside className="graph-detail" aria-live="polite">
+            <span>{nodeTypeLabel(selectedNode.node_type)}</span>
+            <h3>{selectedNode.label}</h3>
+            {typeof selectedNode.data.quote === "string" && <p>{selectedNode.data.quote}</p>}
+            {typeof selectedNode.data.url === "string" && (
+              <a href={selectedNode.data.url} target="_blank" rel="noreferrer">打开来源</a>
+            )}
+            <dl>
+              {Object.entries(selectedNode.data).filter(([key, value]) => (
+                !["quote", "url"].includes(key) && ["string", "number", "boolean"].includes(typeof value)
+              )).slice(0, 6).map(([key, value]) => (
+                <div key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>
+              ))}
+            </dl>
+          </aside>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function filterGraph(nodes: EvidenceNode[], edges: EvidenceEdge[], view: GraphView) {
+  if (view === "conclusion") return conclusionGraph(nodes, edges);
+  if (view === "retrieval") return retrievalGraph(nodes, edges);
+  return entityGraph(nodes, edges);
+}
+
+function conclusionGraph(nodes: EvidenceNode[], edges: EvidenceEdge[]) {
+  const query = nodes.find((node) => node.node_type === "query");
+  const claims = nodes.filter((node) => node.node_type === "claim");
+  const rootCause = claims.find((node) => node.data.category === "root_cause");
+  if (!rootCause) return connectedSubgraph(nodes, edges, new Set(["ABOUT", "SUPPORTS", "OBSERVED_IN"]));
+
+  const outcomes = claims.filter((node) => ["action", "risk"].includes(String(node.data.category)));
+  const evidenceIds = new Set(
+    edges
+      .filter((edge) => (
+        edge.target === rootCause.id && ["SUPPORTS", "OBSERVED_IN"].includes(edge.edge_type)
+      ))
+      .map((edge) => edge.source)
+  );
+  const evidence = nodes.filter((node) => evidenceIds.has(node.id));
+  const visibleNodes = [query, ...evidence, rootCause, ...outcomes].filter(
+    (node): node is EvidenceNode => Boolean(node)
+  );
+  const visibleIds = new Set(visibleNodes.map((node) => node.id));
+  const supportEdges = edges.filter((edge) => (
+    edge.target === rootCause.id && evidenceIds.has(edge.source)
+  ));
+  const queryEdge = query
+    ? edges.find((edge) => edge.source === query.id && edge.target === rootCause.id)
+    : undefined;
+  const outcomeEdges = outcomes.map((node) => presentationEdge(rootCause.id, node.id, "LEADS_TO"));
+  return {
+    nodes: visibleNodes,
+    edges: [...(queryEdge ? [queryEdge] : []), ...supportEdges, ...outcomeEdges].filter(
+      (edge) => visibleIds.has(edge.source) && visibleIds.has(edge.target)
+    )
+  };
+}
+
+function retrievalGraph(nodes: EvidenceNode[], edges: EvidenceEdge[]) {
+  const query = nodes.find((node) => node.node_type === "query");
+  const plans = nodes
+    .filter((node) => node.node_type === "plan")
+    .sort((left, right) => planNumber(left.label) - planNumber(right.label));
+  const returnedIds = new Set(
+    edges.filter((edge) => edge.edge_type === "RETURNS").map((edge) => edge.target)
+  );
+  const returned = nodes.filter((node) => returnedIds.has(node.id));
+  const visibleNodes = [query, ...plans, ...returned].filter(
+    (node): node is EvidenceNode => Boolean(node)
+  );
+  const chain: EvidenceEdge[] = [];
+  if (query && plans[0]) chain.push(presentationEdge(query.id, plans[0].id, "STARTS"));
+  plans.slice(1).forEach((node, index) => {
+    chain.push(presentationEdge(plans[index].id, node.id, "FOLLOWS"));
+  });
+  const tail = plans.at(-1) ?? query;
+  if (tail) returned.forEach((node) => chain.push(presentationEdge(tail.id, node.id, "RETURNS")));
+  return { nodes: visibleNodes, edges: chain };
+}
+
+function entityGraph(nodes: EvidenceNode[], edges: EvidenceEdge[]) {
+  const symptoms = nodes.filter((node) => node.node_type === "symptom");
+  const roots = symptoms.length
+    ? symptoms
+    : nodes.filter((node) => node.node_type === "evidence");
+  const rootIds = new Set(roots.map((node) => node.id));
+  const directEdges = edges.filter((edge) => (
+    entityEdges.has(edge.edge_type) && (rootIds.has(edge.source) || rootIds.has(edge.target))
+  ));
+  const ids = new Set([
+    ...rootIds,
+    ...directEdges.flatMap((edge) => [edge.source, edge.target])
+  ]);
+  const visibleEdges = edges.filter((edge) => (
+    entityEdges.has(edge.edge_type) && ids.has(edge.source) && ids.has(edge.target)
+  ));
+  return {
+    nodes: nodes.filter((node) => ids.has(node.id)),
+    edges: visibleEdges
+  };
+}
+
+function connectedSubgraph(nodes: EvidenceNode[], edges: EvidenceEdge[], edgeTypes: Set<string>) {
+  const nodeTypes = new Set(["query", "claim", "symptom", "evidence"]);
+  const visibleNodes = nodes.filter((node) => nodeTypes.has(node.node_type));
+  const ids = new Set(visibleNodes.map((node) => node.id));
+  const visibleEdges = edges.filter((edge) => (
+    edgeTypes.has(edge.edge_type) && ids.has(edge.source) && ids.has(edge.target)
+  ));
+  const connected = new Set(visibleEdges.flatMap((edge) => [edge.source, edge.target]));
+  return {
+    nodes: visibleNodes.filter((node) => node.node_type === "query" || connected.has(node.id)),
+    edges: visibleEdges
+  };
+}
+
+function presentationEdge(source: string, target: string, edgeType: string): EvidenceEdge {
+  return {
+    id: `presentation-${edgeType}-${source}-${target}`,
+    source,
+    target,
+    edge_type: edgeType,
+    data: { presentation: true }
+  };
+}
+
+function layeredPositions(
+  nodes: EvidenceNode[],
+  edges: EvidenceEdge[],
+  view: GraphView,
+  compact: boolean
+): Map<string, { x: number; y: number }> {
+  const positions = new Map<string, { x: number; y: number }>();
+  if (view === "entities") {
+    if (compact) positionEntityGroups(nodes, edges, positions);
+    return positions;
+  }
+  if (view === "retrieval") {
+    positionRetrieval(nodes, positions, compact);
+    return positions;
+  }
+  positionConclusion(nodes, positions, compact);
+  return positions;
+}
+
+function positionConclusion(
+  nodes: EvidenceNode[],
+  positions: Map<string, { x: number; y: number }>,
+  compact: boolean
+) {
+  const query = nodes.find((node) => node.node_type === "query");
+  const evidence = nodes.filter((node) => ["symptom", "evidence"].includes(node.node_type));
+  const root = nodes.find((node) => node.node_type === "claim" && node.data.category === "root_cause");
+  const outcomes = nodes.filter((node) => (
+    node.node_type === "claim" && ["action", "risk"].includes(String(node.data.category))
+  ));
+  if (compact) {
+    if (query) positions.set(query.id, { x: 170, y: 65 });
+    evidence.forEach((node, index) => {
+      const finalOddItem = evidence.length % 2 === 1 && index === evidence.length - 1;
+      positions.set(node.id, {
+        x: finalOddItem ? 170 : index % 2 === 0 ? 95 : 245,
+        y: 175 + Math.floor(index / 2) * 104
+      });
+    });
+    const evidenceRows = Math.ceil(evidence.length / 2);
+    const rootY = 195 + evidenceRows * 104;
+    if (root) positions.set(root.id, { x: 170, y: rootY });
+    outcomes.forEach((node, index) => {
+      positions.set(node.id, { x: 170, y: rootY + 128 + index * 112 });
+    });
+    return;
+  }
+  if (query) positions.set(query.id, { x: 430, y: 60 });
+  distribute(evidence, positions, 120, 170, 520);
+  if (root) positions.set(root.id, { x: 430, y: 345 });
+  distribute(outcomes, positions, 740, 220, 490);
+}
+
+function positionEntityGroups(
+  nodes: EvidenceNode[],
+  edges: EvidenceEdge[],
+  positions: Map<string, { x: number; y: number }>
+) {
+  const roots = nodes.filter((node) => ["symptom", "evidence"].includes(node.node_type));
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  let y = 70;
+  roots.forEach((root) => {
+    positions.set(root.id, { x: 170, y });
+    const neighbors = edges
+      .filter((edge) => edge.source === root.id || edge.target === root.id)
+      .map((edge) => byId.get(edge.source === root.id ? edge.target : edge.source))
+      .filter((node): node is EvidenceNode => Boolean(node));
+    neighbors.forEach((node, index) => {
+      positions.set(node.id, {
+        x: index % 2 === 0 ? 95 : 245,
+        y: y + 104 + Math.floor(index / 2) * 90
+      });
+    });
+    y += 154 + Math.ceil(neighbors.length / 2) * 90;
+  });
+}
+
+function positionRetrieval(
+  nodes: EvidenceNode[],
+  positions: Map<string, { x: number; y: number }>,
+  compact: boolean
+) {
+  const query = nodes.find((node) => node.node_type === "query");
+  const plans = nodes.filter((node) => node.node_type === "plan");
+  const returned = nodes.filter((node) => ["symptom", "evidence"].includes(node.node_type));
+  if (compact) {
+    if (query) positions.set(query.id, { x: 170, y: 60 });
+    plans.forEach((node, index) => positions.set(node.id, { x: 170, y: 160 + index * 82 }));
+    const resultY = 160 + plans.length * 82 + 20;
+    returned.forEach((node, index) => positions.set(node.id, { x: 170, y: resultY + index * 82 }));
+    return;
+  }
+  if (query) positions.set(query.id, { x: 400, y: 55 });
+  plans.forEach((node, index) => {
+    const row = Math.floor(index / 2);
+    const fromLeft = row % 2 === 0;
+    const first = index % 2 === 0;
+    positions.set(node.id, {
+      x: first === fromLeft ? 245 : 555,
+      y: 155 + row * 96
+    });
+  });
+  const resultY = 155 + Math.ceil(plans.length / 2) * 96;
+  distribute(returned, positions, 400, resultY, resultY + Math.max(1, returned.length - 1) * 90);
+}
+
+function distribute(
+  nodes: EvidenceNode[],
+  positions: Map<string, { x: number; y: number }>,
+  x: number,
+  startY: number,
+  endY: number
+) {
+  nodes.forEach((node, index) => {
+    const ratio = nodes.length <= 1 ? 0.5 : index / (nodes.length - 1);
+    positions.set(node.id, { x, y: startY + (endY - startY) * ratio });
+  });
+}
+
+function graphLabel(node: EvidenceNode): string {
+  if (node.node_type === "query") return "诊断问题";
+  if (node.node_type === "plan") return node.label.replace("SEARCH_", "");
+  if (node.node_type === "entity") {
+    return node.label.length > 18 ? `${node.label.slice(0, 17)}…` : node.label;
+  }
+  const prefix = node.node_type === "claim"
+    ? {
+        observation: "现象",
+        root_cause: "根因",
+        action: "操作",
+        risk: "风险"
+      }[String(node.data.category)]
+    : node.node_type === "symptom" ? "现场" : node.node_type === "evidence" ? "文档" : "";
+  const value = prefix ? `${prefix}：${node.label}` : node.label;
+  return value.length > 46 ? `${value.slice(0, 45)}…` : value;
+}
+
+function edgeLabel(value: string): string {
+  return {
+    ABOUT: "对应",
+    SUPPORTS: "支持",
+    OBSERVED_IN: "观测",
+    LEADS_TO: "导出",
+    STARTS: "开始",
+    FOLLOWS: "下一步",
+    RETURNS: "得到"
+  }[value] ?? value;
+}
+
+function planNumber(label: string): number {
+  return Number.parseInt(label, 10) || Number.MAX_SAFE_INTEGER;
+}
+
+function nodeTypeLabel(type: EvidenceNode["node_type"]): string {
+  return {
+    query: "诊断问题",
+    plan: "检索步骤",
+    symptom: "现场证据",
+    claim: "诊断结论",
+    evidence: "文档证据",
+    source: "来源",
+    entity: "实体"
+  }[type];
 }
