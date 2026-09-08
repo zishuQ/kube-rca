@@ -1,6 +1,6 @@
 审查基线：f10f2e9f3cb8937b365fa0304fa694790deb0b68
 本地修复起始 HEAD：f10f2e9f3cb8937b365fa0304fa694790deb0b68
-修复结束 HEAD / 分支：fix/b01-b13-acceptance @ 1b5a22c650c219a23c666ed15db9717aa64e549a
+修复结束 HEAD / 分支：fix/b01-b13-acceptance @ e439e54f8c44131f2cdc47c03a9cf7d8e66b9180（acceptance-results 的 HEAD 字段若再提交会后移一次，以 `git rev-parse HEAD` 为准）
 工作区额外未提交改动：用户在基线上已有大量未提交架构改动（SQLite→PostgreSQL/Alembic、删除部分旧测试等）。本轮未回退、未覆盖那些改动，按当前符号重新定位缺陷。
 实际部署范围：本地单机。共享多用户鉴权未实现、未验收。
 Python / uv / Node / npm / OS：Python 3.12.7；uv 0.11.14；Node v24.10.0；npm 11.16.0；Linux WSL2 x86_64
