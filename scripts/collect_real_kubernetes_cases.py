@@ -178,7 +178,7 @@ def _title_match_score(title: str, query: str) -> int:
 
 
 def _timestamp(value: object) -> str:
-    return datetime.fromtimestamp(int(value), UTC).isoformat()
+    return datetime.fromtimestamp(int(str(value)), UTC).isoformat()
 
 
 def _owner(item: dict[str, Any]) -> dict[str, str]:
@@ -192,7 +192,10 @@ def _owner(item: dict[str, Any]) -> dict[str, str]:
 
 
 def _request_json(
-    client: httpx.Client, path: str, params: dict[str, object], retries: int = 3
+    client: httpx.Client,
+    path: str,
+    params: dict[str, str | int | float | bool | None],
+    retries: int = 3,
 ) -> dict[str, Any]:
     for attempt in range(retries + 1):
         try:
@@ -221,7 +224,7 @@ def collect(
 ) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]], int | None]:
     questions: dict[int, dict[str, Any]] = {}
     quota_remaining: int | None = None
-    common: dict[str, object] = {
+    common: dict[str, str | int | float | bool | None] = {
         "site": "stackoverflow",
         "tagged": "kubernetes",
         "accepted": "true",
@@ -250,7 +253,10 @@ def collect(
     answers: dict[int, dict[str, Any]] = {}
     for offset in range(0, len(answer_ids), 100):
         batch = answer_ids[offset : offset + 100]
-        params: dict[str, object] = {"site": "stackoverflow", "filter": "withbody"}
+        params: dict[str, str | int | float | bool | None] = {
+            "site": "stackoverflow",
+            "filter": "withbody",
+        }
         if api_key:
             params["key"] = api_key
         payload = _request_json(client, f"/answers/{';'.join(map(str, batch))}", params)

@@ -10,12 +10,9 @@ from typing import Any
 import httpx
 
 from cloud_diag.config import (
-    LLMSettings,
     ModelGatewaySettings,
     ModelRole,
-    ModelRoleSettings,
     ModelTarget,
-    ProviderSettings,
 )
 from cloud_diag.providers.adapters import ProviderAdapterClient
 from cloud_diag.providers.models import (
@@ -52,13 +49,8 @@ class ModelGateway:
     def __init__(
         self,
         settings: ModelGatewaySettings,
-        legacy: LLMSettings | None = None,
         transports: dict[str, httpx.AsyncBaseTransport] | None = None,
     ) -> None:
-        self.legacy_mode = False
-        if not settings.enabled and legacy is not None and legacy.enabled:
-            settings = _legacy_settings(legacy)
-            self.legacy_mode = True
         self.settings = settings
         transports = transports or {}
         self._clients = {
@@ -127,7 +119,12 @@ class ModelGateway:
         await asyncio.gather(*(client.close() for client in self._clients.values()))
 
     async def generate_json(
-        self, role: ModelRole, system: str, user: str
+        self,
+        role: ModelRole,
+        system: str,
+        user: str,
+        *,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         targets = self._targets_for_role(role)
         if not targets:
@@ -139,8 +136,16 @@ class ModelGateway:
             for retry_index in range(provider.max_retries + 1):
                 attempt = retry_index + 1
                 started = time.monotonic()
+                remaining = None
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        last_code = "DEADLINE_EXCEEDED"
+                        break
                 try:
-                    result = await client.generate_json(target, system, user)
+                    result = await client.generate_json(
+                        target, system, user, timeout=remaining
+                    )
                 except ProviderError as exc:
                     last_code = exc.code
                     record_model_call(
@@ -201,7 +206,7 @@ class ModelGateway:
                 )
                 for index, target in enumerate(role.targets, start=1)
             ]
-        return ProviderCatalog(providers=providers, roles=roles, legacy_mode=self.legacy_mode)
+        return ProviderCatalog(providers=providers, roles=roles)
 
     async def probe(self, provider_id: str) -> ProviderProbeResult:
         provider = self.settings.providers.get(provider_id)
@@ -235,27 +240,3 @@ class ModelGateway:
             selected_models=selected,
             visible_models=visible_selected,
         )
-
-
-def _legacy_settings(legacy: LLMSettings) -> ModelGatewaySettings:
-    assert legacy.base_url is not None
-    provider = ProviderSettings(
-        adapter="openai_compatible",
-        base_url=legacy.base_url,
-        api_key=legacy.api_key,
-        requires_api_key=False,
-        timeout_seconds=legacy.timeout_seconds,
-        max_retries=0,
-    )
-    target = ModelTarget(
-        model=legacy.model,
-        provider="legacy",
-        max_output_tokens=legacy.max_output_tokens,
-    )
-    return ModelGatewaySettings(
-        providers={"legacy": provider},
-        roles={
-            "answer": ModelRoleSettings(targets=[target]),
-            "rewrite": ModelRoleSettings(targets=[target]),
-        },
-    )

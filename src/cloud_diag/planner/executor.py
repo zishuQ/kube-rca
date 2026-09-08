@@ -127,7 +127,9 @@ class BoundedPlanner:
 
         try:
             async with optional_timeout(budget.remaining_seconds):
-                final = await engine.finalize(query, bundles, degraded=limit_reached)
+                final = await engine.finalize(
+                    query, bundles, degraded=limit_reached
+                )
         except TimeoutError:
             deduplicated: dict[str, Candidate] = {}
             for bundle in bundles:
@@ -176,9 +178,6 @@ class BoundedPlanner:
                 )
             )
             return [result]
-        if action.action == RetrievalAction.FOLLOW_ENTITY_RELATIONS:
-            candidates = [candidate for bundle in existing for candidate in bundle.candidates]
-            return [await engine.entity_related_candidates(candidates)]
         if action.action == RetrievalAction.SEARCH_BM25:
             calls = [engine.search_bm25(variant) for variant in selected]
         elif action.action == RetrievalAction.SEARCH_LIGHTRAG_MIX:
@@ -187,6 +186,14 @@ class BoundedPlanner:
             calls = [engine.search_lightrag(variant, "naive") for variant in selected]
         elif action.action == RetrievalAction.SEARCH_LIGHTRAG_LOCAL:
             calls = [engine.search_lightrag(variant, "local") for variant in selected]
+        elif action.action == RetrievalAction.SEARCH_LIGHTRAG_GLOBAL:
+            calls = [engine.search_lightrag(variant, "global") for variant in selected]
+        elif action.action == RetrievalAction.SEARCH_LIGHTRAG_HYBRID:
+            calls = [engine.search_lightrag(variant, "hybrid") for variant in selected]
+        elif action.action == RetrievalAction.SEARCH_LIGHTRAG_HYDE:
+            # HyDE is intentionally one bounded semantic expansion, never a
+            # fan-out over every MQE variant.
+            calls = [engine.search_lightrag_hyde(variant) for variant in selected[:1]]
         else:
             return []
         results = await asyncio.gather(*calls, return_exceptions=True)

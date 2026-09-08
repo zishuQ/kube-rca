@@ -4,7 +4,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from cloud_diag.api.deps import get_container, require_api_key
@@ -45,6 +45,36 @@ async def diagnose(payload: DiagnosisRequest, request: Request) -> DiagnosisResu
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@router.get("")
+async def list_diagnoses(
+    request: Request, limit: int = Query(default=40, ge=1, le=100)
+) -> list[dict[str, object]]:
+    """List durable diagnosis summaries used by the history sidebar."""
+    rows = await get_container(request).database.fetch_all(
+        """
+        SELECT qr.id, qr.query_text, qr.route, qr.status, qr.started_at,
+               qr.finished_at, qr.elapsed_ms
+        FROM query_runs qr
+        LEFT JOIN agent_runs ar ON ar.run_id = qr.id
+        WHERE qr.status = 'completed'
+          AND (qr.config_json ? 'result' OR ar.result_json IS NOT NULL)
+        ORDER BY qr.started_at DESC
+        LIMIT :limit
+        """,
+        {"limit": limit},
+    )
+    return [
+        {
+            "id": str(row["id"]),
+            "query": str(row["query_text"]),
+            "route": str(row["route"]),
+            "status": str(row["status"]),
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "elapsed_ms": row["elapsed_ms"],
+        }
+        for row in rows
+    ]
 @router.post("/stream")
 async def diagnose_stream(payload: DiagnosisRequest, request: Request) -> StreamingResponse:
     container = get_container(request)
@@ -76,7 +106,7 @@ async def replay_events(
     last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
 ) -> StreamingResponse:
     container = get_container(request)
-    if container.diagnosis.events.get(run_id) is None:
+    if await container.diagnosis.events.get(run_id) is None:
         raise HTTPException(status_code=404, detail="Diagnosis run not found")
     sequence = _event_sequence(last_event_id)
     return StreamingResponse(
@@ -118,7 +148,7 @@ async def resume_diagnosis(
 
 @run_router.get("/{run_id}/result", response_model=DiagnosisResult)
 async def get_stream_result(run_id: str, request: Request) -> DiagnosisResult:
-    result = get_container(request).diagnosis.get_stream_result(run_id)
+    result = await get_container(request).diagnosis.get_stream_result(run_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Diagnosis result not available")
     return result
@@ -131,7 +161,7 @@ async def _stream_events(
     settings = container.settings.agentic_rag
     heartbeat_at = asyncio.get_running_loop().time()
     while True:
-        events = diagnosis.events.list_after(run_id, sequence)
+        events = await diagnosis.events.list_after(run_id, sequence)
         for event in events:
             sequence = event.sequence
             data = json.dumps(
@@ -146,7 +176,7 @@ async def _stream_events(
                 separators=(",", ":"),
             )
             yield f"id: {event.sequence}\nevent: {event.event_type}\ndata: {data}\n\n"
-        run = diagnosis.events.get(run_id)
+        run = await diagnosis.events.get(run_id)
         terminal = {"completed", "failed", "interrupted", "expired"}
         if run is None or (run.status in terminal and not events):
             break
@@ -167,15 +197,33 @@ def _event_sequence(value: str | None) -> int:
 @router.get("/{run_id}")
 async def get_diagnosis(run_id: str, request: Request) -> dict[str, object]:
     container = get_container(request)
-    run = container.database.fetch_one("SELECT * FROM query_runs WHERE id = ?", (run_id,))
+    run = await container.database.fetch_one(
+        "SELECT * FROM query_runs WHERE id = :run_id", {"run_id": run_id}
+    )
     if not run:
         raise HTTPException(status_code=404, detail="Diagnosis run not found")
-    claims = container.database.fetch_all("SELECT * FROM claims WHERE run_id = ?", (run_id,))
-    citations = container.database.fetch_all("SELECT * FROM citations WHERE run_id = ?", (run_id,))
-    nodes = container.database.fetch_all("SELECT * FROM evidence_nodes WHERE run_id = ?", (run_id,))
-    edges = container.database.fetch_all("SELECT * FROM evidence_edges WHERE run_id = ?", (run_id,))
+    claims = await container.database.fetch_all(
+        "SELECT * FROM claims WHERE run_id = :run_id", {"run_id": run_id}
+    )
+    citations = await container.database.fetch_all(
+        "SELECT * FROM citations WHERE run_id = :run_id", {"run_id": run_id}
+    )
+    nodes = await container.database.fetch_all(
+        "SELECT * FROM evidence_nodes WHERE run_id = :run_id", {"run_id": run_id}
+    )
+    edges = await container.database.fetch_all(
+        "SELECT * FROM evidence_edges WHERE run_id = :run_id", {"run_id": run_id}
+    )
+    config = _json_object(run["config_json"])
+    result = config.get("result")
+    if not isinstance(result, dict):
+        agent_run = await container.database.fetch_one(
+            "SELECT result_json FROM agent_runs WHERE run_id = :run_id", {"run_id": run_id}
+        )
+        result = _json_object(agent_run["result_json"]) if agent_run else None
     return {
         "run": dict(run),
+        "result": result,
         "claims": [dict(row) for row in claims],
         "citations": [dict(row) for row in citations],
         "evidence_graph": {
@@ -184,7 +232,7 @@ async def get_diagnosis(run_id: str, request: Request) -> dict[str, object]:
                     "id": row["id"],
                     "node_type": row["node_type"],
                     "label": row["label"],
-                    "data": json.loads(row["data_json"]),
+                    "data": _json_object(row["data_json"]),
                 }
                 for row in nodes
             ],
@@ -194,9 +242,21 @@ async def get_diagnosis(run_id: str, request: Request) -> dict[str, object]:
                     "source": row["source_node_id"],
                     "target": row["target_node_id"],
                     "edge_type": row["edge_type"],
-                    "data": json.loads(row["data_json"]),
+                    "data": _json_object(row["data_json"]),
                 }
                 for row in edges
             ],
         },
     }
+
+
+def _json_object(value: object) -> dict[str, object]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+        return decoded if isinstance(decoded, dict) else {}
+    return {}

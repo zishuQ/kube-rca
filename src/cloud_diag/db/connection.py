@@ -1,80 +1,108 @@
 from __future__ import annotations
 
-import sqlite3
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
-from pathlib import Path
-from typing import Any, cast
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from typing import Any
+
+from sqlalchemy import bindparam, text
+from sqlalchemy.engine import RowMapping
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.sql.elements import TextClause
 
 
 class Database:
-    def __init__(self, path: Path, migrations_dir: Path | None = None) -> None:
-        self.path = path
-        workspace_migrations = Path.cwd() / "migrations"
-        source_migrations = Path(__file__).resolve().parents[3] / "migrations"
-        packaged_migrations = Path(__file__).resolve().parents[1] / "resources" / "migrations"
-        if migrations_dir:
-            self.migrations_dir = migrations_dir
-        elif workspace_migrations.is_dir():
-            self.migrations_dir = workspace_migrations
-        elif source_migrations.is_dir():
-            self.migrations_dir = source_migrations
-        else:
-            self.migrations_dir = packaged_migrations
+    """SQLAlchemy 2 async access to the application PostgreSQL database."""
 
-    def connect(self) -> sqlite3.Connection:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=5.0, check_same_thread=False)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA journal_mode = WAL")
-        connection.execute("PRAGMA synchronous = NORMAL")
-        connection.execute("PRAGMA busy_timeout = 5000")
-        return connection
+    def __init__(self, url: str) -> None:
+        if not url.startswith(("postgresql+psycopg://", "postgresql://")):
+            raise ValueError("CLOUD_DIAG_DATABASE_URL must be a PostgreSQL URL")
+        sqlalchemy_url = url.replace("postgresql://", "postgresql+psycopg://", 1)
+        self.url = sqlalchemy_url
+        self.engine: AsyncEngine = create_async_engine(
+            sqlalchemy_url,
+            pool_pre_ping=True,
+            pool_size=10,
+            max_overflow=20,
+        )
 
-    def migrate(self) -> None:
-        if not self.migrations_dir.is_dir():
-            raise RuntimeError(f"Migration directory not found: {self.migrations_dir}")
-        with self.connect() as connection:
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS schema_migrations "
-                "(version TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-            )
-            applied = {
-                str(row["version"])
-                for row in connection.execute("SELECT version FROM schema_migrations")
-            }
-            for migration in sorted(self.migrations_dir.glob("*.sql")):
-                if migration.name in applied:
-                    continue
-                connection.executescript(migration.read_text(encoding="utf-8"))
-                connection.execute(
-                    "INSERT INTO schema_migrations(version) VALUES (?)", (migration.name,)
-                )
-            connection.commit()
+    async def close(self) -> None:
+        await self.engine.dispose()
 
-    @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        connection = self.connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
+    async def ping(self) -> bool:
+        row = await self.fetch_one("SELECT 1 AS ok")
+        return bool(row and row["ok"] == 1)
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[AsyncConnection]:
+        async with self.engine.begin() as connection:
             yield connection
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
 
-    def fetch_one(self, query: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
-        with self.connect() as connection:
-            return cast(sqlite3.Row | None, connection.execute(query, params).fetchone())
+    async def fetch_one(
+        self,
+        query: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        expanding: Sequence[str] = (),
+        connection: AsyncConnection | None = None,
+    ) -> RowMapping | None:
+        if connection is not None:
+            result = await connection.execute(self._statement(query, expanding), dict(params or {}))
+            return result.mappings().first()
+        async with self.engine.connect() as connection:
+            statement = self._statement(query, expanding)
+            result = await connection.execute(statement, dict(params or {}))
+            return result.mappings().first()
 
-    def fetch_all(self, query: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
-        with self.connect() as connection:
-            return list(connection.execute(query, params).fetchall())
+    async def fetch_all(
+        self,
+        query: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        expanding: Sequence[str] = (),
+        connection: AsyncConnection | None = None,
+    ) -> list[RowMapping]:
+        if connection is not None:
+            result = await connection.execute(self._statement(query, expanding), dict(params or {}))
+            return list(result.mappings().all())
+        async with self.engine.connect() as connection:
+            statement = self._statement(query, expanding)
+            result = await connection.execute(statement, dict(params or {}))
+            return list(result.mappings().all())
 
-    def execute(self, query: str, params: Sequence[Any] = ()) -> None:
-        with self.connect() as connection:
-            connection.execute(query, params)
-            connection.commit()
+    async def execute(
+        self,
+        query: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        connection: AsyncConnection | None = None,
+    ) -> None:
+        statement = text(query)
+        if connection is not None:
+            await connection.execute(statement, dict(params or {}))
+            return
+        async with self.engine.begin() as owned_connection:
+            await owned_connection.execute(statement, dict(params or {}))
+
+    async def execute_many(
+        self,
+        query: str,
+        params: Sequence[Mapping[str, Any]],
+        *,
+        connection: AsyncConnection | None = None,
+    ) -> None:
+        statement = text(query)
+        values = [dict(item) for item in params]
+        if not values:
+            return
+        if connection is not None:
+            await connection.execute(statement, values)
+            return
+        async with self.engine.begin() as owned_connection:
+            await owned_connection.execute(statement, values)
+
+    @staticmethod
+    def _statement(query: str, expanding: Sequence[str]) -> TextClause:
+        statement = text(query)
+        for name in expanding:
+            statement = statement.bindparams(bindparam(name, expanding=True))
+        return statement

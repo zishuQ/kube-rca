@@ -9,10 +9,9 @@ import uuid
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from functools import partial
-from pathlib import Path
 from typing import Any, Literal, cast
 
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from pydantic import BaseModel, Field
 
 from cloud_diag.answer.composer import AnswerComposer
@@ -21,8 +20,13 @@ from cloud_diag.answer.models import DiagnosticAnswer, EvidenceGraph
 from cloud_diag.compat import LIGHTRAG_COMMIT, LIGHTRAG_VERSION
 from cloud_diag.config import AppSettings, ModelRole
 from cloud_diag.db.connection import Database
+from cloud_diag.ingest.incident_classifier import IncidentClassifier
 from cloud_diag.ingest.normalizers import DocumentInput, NormalizationContext, NormalizerRegistry
-from cloud_diag.ingest.redaction import redact_secrets
+from cloud_diag.ingest.redaction import (
+    REDACTION_POLICY_VERSION,
+    redact_question,
+    redact_secrets,
+)
 from cloud_diag.planner.actions import PlannerTrace
 from cloud_diag.planner.agentic_graph import DeepAgenticGraph, DeepGraphContext, DeepRAGState
 from cloud_diag.planner.budget import BudgetExceeded, PlannerBudget, optional_timeout
@@ -34,9 +38,17 @@ from cloud_diag.provenance.hashing import sha256_text, stable_id
 from cloud_diag.providers.models import ModelCallTrace
 from cloud_diag.providers.tracing import capture_model_calls
 from cloud_diag.retrieval.engine import RetrievalEngine
-from cloud_diag.retrieval.models import Candidate, QueryVariant, RetrievalBundle, RetrievalEvent
+from cloud_diag.retrieval.models import (
+    Candidate,
+    EvidenceCoverage,
+    QueryVariant,
+    RetrievalBundle,
+    RetrievalEvent,
+)
+from cloud_diag.retrieval.query_budget import bound_internal_query
 from cloud_diag.retrieval.rewrite import QueryRewriter
 from cloud_diag.retrieval.router import DepthRouter, RouteDecision
+from cloud_diag.retrieval.scope import RetrievalScope
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +72,7 @@ class ModelOverride(BaseModel):
 
 class DiagnosisRequest(BaseModel):
     question: str = Field(min_length=2, max_length=20_000)
+    raw_input: str | None = Field(default=None, min_length=2, max_length=2_000_000)
     artifacts: IncidentArtifacts = Field(default_factory=IncidentArtifacts)
     force_depth: Literal["fast", "deep"] | None = None
     subject_id: str | None = Field(default=None, max_length=200)
@@ -68,7 +81,7 @@ class DiagnosisRequest(BaseModel):
     )
     product_versions: list[str] = Field(default_factory=list, max_length=10)
     model_overrides: dict[ModelRole, ModelOverride] = Field(
-        default_factory=dict, max_length=5
+        default_factory=dict, max_length=6
     )
 
 
@@ -79,6 +92,7 @@ class DiagnosisResult(BaseModel):
     answer: DiagnosticAnswer
     evidence_graph: EvidenceGraph
     retrieved_section_ids: list[str]
+    evidence_coverage: EvidenceCoverage = Field(default_factory=EvidenceCoverage)
     retrieval_trace: list[RetrievalEvent]
     planner_trace: PlannerTrace | None = None
     model_trace: list[ModelCallTrace] = Field(default_factory=list)
@@ -99,6 +113,7 @@ class DiagnosisService:
         graph_builder: EvidenceGraphBuilder,
         grader: EvidenceGrader | None = None,
         followup_planner: FollowupPlanner | None = None,
+        incident_classifier: IncidentClassifier | None = None,
     ) -> None:
         self.database = database
         self.settings = settings
@@ -112,11 +127,12 @@ class DiagnosisService:
         self.events = AgentEventStore(database)
         self.grader = grader or EvidenceGrader(None)
         self.followup_planner = followup_planner or FollowupPlanner(None)
+        self.incident_classifier = incident_classifier or IncidentClassifier(None)
         self.deep_graph: DeepAgenticGraph | None = None
-        self._checkpointer_context: AbstractAsyncContextManager[AsyncSqliteSaver] | None = None
+        self._checkpointer_context: AbstractAsyncContextManager[AsyncPostgresSaver] | None = None
         self._start_lock = asyncio.Lock()
         self._background_tasks: dict[str, asyncio.Task[None]] = {}
-        self._kg_ready = not settings.lightrag.vector_only_ingestion
+        self._kg_ready = False
 
     async def start(self, *, kg_ready: bool | None = None) -> None:
         if self.deep_graph is not None:
@@ -127,15 +143,13 @@ class DiagnosisService:
             os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
             os.environ.setdefault("LANGCHAIN_TRACING_V2", "false")
             os.environ.setdefault("LANGSMITH_TRACING", "false")
-            checkpoint_path = self.settings.agentic_rag.checkpoint_path
-            if checkpoint_path is None:
-                checkpoint_path = self.database.path.with_name("langgraph_checkpoints.sqlite3")
-            Path(checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
-            context = AsyncSqliteSaver.from_conn_string(str(checkpoint_path))
+            context = AsyncPostgresSaver.from_conn_string(
+                self.settings.checkpoint_database_url
+            )
             saver = await context.__aenter__()
             await saver.setup()
             self._checkpointer_context = cast(
-                AbstractAsyncContextManager[AsyncSqliteSaver], context
+                AbstractAsyncContextManager[AsyncPostgresSaver], context
             )
             self._kg_ready = self._kg_ready if kg_ready is None else kg_ready
             self.deep_graph = DeepAgenticGraph(
@@ -152,10 +166,11 @@ class DiagnosisService:
                 events=self.events,
                 start_run=self._graph_start_run,
                 persist_result=self._persist_result,
+                persist_snapshot=self._persist_snapshot,
                 kg_ready=self._kg_ready,
             )
-            self.events.interrupt_running()
-            expired = self.events.cleanup(
+            await self.events.interrupt_running()
+            expired = await self.events.cleanup(
                 self.settings.agentic_rag.completed_checkpoint_ttl_hours,
                 self.settings.agentic_rag.interrupted_checkpoint_ttl_hours,
                 self.settings.agentic_rag.event_retention_hours,
@@ -169,7 +184,7 @@ class DiagnosisService:
                         exc_info=True,
                     )
                     continue
-                self.events.mark_checkpoint_deleted(run_id)
+                await self.events.mark_checkpoint_deleted(run_id)
 
     async def close(self) -> None:
         for task in self._background_tasks.values():
@@ -190,6 +205,7 @@ class DiagnosisService:
     async def _diagnose(
         self, request: DiagnosisRequest, model_trace: list[ModelCallTrace]
     ) -> DiagnosisResult:
+        request = await self._prepare_request(request)
         started = time.monotonic()
         run_id = stable_id(
             "run", datetime.now(UTC).isoformat(), request.question, length=24
@@ -217,13 +233,13 @@ class DiagnosisService:
         try:
             async with optional_timeout(budget.remaining_seconds):
                 variants = await self.rewriter.rewrite(
-                    retrieval_query, self.settings.planner.max_variants_per_rewrite
+                    retrieval_query, self.settings.planner.fast_mqe_variants
                 )
         except TimeoutError:
             variants = self.rewriter.fallback(
-                retrieval_query, self.settings.planner.max_variants_per_rewrite
+                retrieval_query, self.settings.planner.fast_mqe_variants
             )
-        self._start_run(
+        await self._start_run(
             run_id,
             request.question,
             route,
@@ -234,7 +250,9 @@ class DiagnosisService:
         try:
             try:
                 async with optional_timeout(budget.remaining_seconds):
-                    bundle = await self.retrieval.fast_search(retrieval_query, variants)
+                    bundle = await self.retrieval.fast_search(
+                        retrieval_query, variants, scope=self._scope(request)
+                    )
             except TimeoutError:
                 bundle = RetrievalBundle(candidates=[], degraded=True)
             bounded: list[Candidate] = []
@@ -246,66 +264,67 @@ class DiagnosisService:
                     break
                 bounded.append(candidate)
             bundle.candidates = bounded
-            if request.products or request.product_versions:
-                before = len(bundle.candidates)
-                bundle.candidates = [
-                    candidate
-                    for candidate in bundle.candidates
-                    if (not request.products or candidate.product in request.products)
-                    and (
-                        not request.product_versions
-                        or candidate.product_version in request.product_versions
-                    )
-                ]
-                bundle.trace.append(
-                    RetrievalEvent(
-                        action="FILTER_SOURCE_SCOPE",
-                        query="configured product/version scope",
-                        variant_id="scope",
-                        result_count=len(bundle.candidates),
-                        elapsed_ms=0,
-                        reason_code=(
-                            "SCOPE_FILTERED"
-                            if len(bundle.candidates) < before
-                            else "SCOPE_OK"
-                        ),
-                    )
-                )
             candidates = incident_candidates + bundle.candidates
-            answer = await self.composer.compose(
-                run_id,
-                request.question,
-                candidates,
-                degraded=bundle.degraded,
-            )
+            try:
+                async with optional_timeout(budget.remaining_for(0.05)):
+                    answer = await self.composer.compose(
+                        run_id,
+                        request.question,
+                        candidates,
+                        degraded=bundle.degraded,
+                    )
+            except TimeoutError:
+                answer = await self.composer.compose_extractive(
+                    run_id, request.question, candidates, degraded=True
+                )
+                answer = answer.model_copy(
+                    update={
+                        "degraded": True,
+                        "warnings": list(
+                            dict.fromkeys([*answer.warnings, "GENERATION_TIMEOUT"])
+                        ),
+                    }
+                )
             graph = self.graph_builder.build(
                 run_id,
                 request.question,
                 answer,
                 candidates,
                 bundle.entities,
+                bundle.relationships,
                 planner_trace,
+                bundle.trace,
             )
             elapsed_ms = int((time.monotonic() - started) * 1000)
-            self._persist_result(run_id, bundle, answer, graph, elapsed_ms)
-            self._persist_model_trace(run_id, model_trace)
-            return DiagnosisResult(
+            await self._persist_result(run_id, bundle, answer, graph, elapsed_ms)
+            await self._persist_model_trace(run_id, model_trace)
+            result = DiagnosisResult(
                 run_id=run_id,
                 route=route,
                 variants=variants,
                 answer=answer,
                 evidence_graph=graph,
                 retrieved_section_ids=[candidate.section_id for candidate in bundle.candidates],
+                evidence_coverage=bundle.evidence_coverage or EvidenceCoverage(),
                 retrieval_trace=bundle.trace,
                 planner_trace=planner_trace,
                 model_trace=model_trace,
                 elapsed_ms=elapsed_ms,
             )
+            await self._persist_snapshot(run_id, result.model_dump(mode="json"))
+            return result
         except Exception as exc:
-            self._persist_model_trace(run_id, model_trace)
-            self.database.execute(
-                "UPDATE query_runs SET status='failed', finished_at=?, error=? WHERE id=?",
-                (datetime.now(UTC).isoformat(), type(exc).__name__, run_id),
+            await self._persist_model_trace(run_id, model_trace)
+            await self.database.execute(
+                """
+                UPDATE query_runs SET status='failed', finished_at=:finished_at, error=:error
+                WHERE id=:run_id
+                """,
+                {
+                    "finished_at": datetime.now(UTC),
+                    "error": type(exc).__name__,
+                    "run_id": run_id,
+                },
             )
             raise
 
@@ -325,10 +344,10 @@ class DiagnosisService:
         await self.start()
         assert self.deep_graph is not None
         input_hash = self._input_hash(request)
-        self.events.create(run_id, input_hash, self.settings.agentic_rag.graph_version)
+        await self.events.create(run_id, input_hash, self.settings.agentic_rag.graph_version)
         owner = f"sync-{uuid.uuid4().hex}"
-        if not lease_acquired and not self.events.acquire(run_id, owner):
-            existing = self.events.result(run_id)
+        if not lease_acquired and not await self.events.acquire(run_id, owner):
+            existing = await self.events.result(run_id)
             if existing is not None:
                 return DiagnosisResult.model_validate(existing)
             raise RuntimeError("Diagnosis run is already active")
@@ -340,12 +359,12 @@ class DiagnosisService:
             state = await self.deep_graph.run(initial, context, resume=resume)
             result = DiagnosisResult.model_validate(state["result"])
             result.model_trace = list(model_trace)
-            self._persist_model_trace(run_id, model_trace)
-            self.events.complete(run_id, result.model_dump(mode="json"))
+            await self._persist_model_trace(run_id, model_trace)
+            await self.events.complete(run_id, result.model_dump(mode="json"))
             return result
         except asyncio.CancelledError:
-            self.events.fail(run_id, "EXECUTION_CANCELLED", interrupted=True)
-            self.events.emit(
+            await self.events.fail(run_id, "EXECUTION_CANCELLED", interrupted=True)
+            await self.events.emit(
                 run_id,
                 "run.failed",
                 {
@@ -357,9 +376,9 @@ class DiagnosisService:
             )
             raise
         except Exception as exc:
-            self.events.fail(run_id, type(exc).__name__)
-            if self.events.get(run_id):
-                self.events.emit(
+            await self.events.fail(run_id, type(exc).__name__)
+            if await self.events.get(run_id):
+                await self.events.emit(
                     run_id,
                     "run.failed",
                     {
@@ -369,16 +388,26 @@ class DiagnosisService:
                         "recoverable": True,
                     },
                 )
-            row = self.database.fetch_one("SELECT id FROM query_runs WHERE id=?", (run_id,))
+            row = await self.database.fetch_one(
+                "SELECT id FROM query_runs WHERE id=:run_id", {"run_id": run_id}
+            )
             if row:
-                self.database.execute(
-                    "UPDATE query_runs SET status='failed', finished_at=?, error=? WHERE id=?",
-                    (datetime.now(UTC).isoformat(), type(exc).__name__, run_id),
+                await self.database.execute(
+                    """
+                    UPDATE query_runs SET status='failed', finished_at=:finished_at, error=:error
+                    WHERE id=:run_id
+                    """,
+                    {
+                        "finished_at": datetime.now(UTC),
+                        "error": type(exc).__name__,
+                        "run_id": run_id,
+                    },
                 )
             raise
 
     async def start_stream(self, request: DiagnosisRequest) -> str:
         await self.start()
+        request = await self._prepare_request(request)
         run_id = stable_id(
             "run", datetime.now(UTC).isoformat(), request.question, length=24
         )
@@ -388,9 +417,9 @@ class DiagnosisService:
         route = RouteDecision(depth="deep", reason_codes=["STREAM_DEEP"])
         retrieval_query = self._retrieval_query(request, incident_clues)
         input_hash = self._input_hash(request)
-        self.events.create(run_id, input_hash, self.settings.agentic_rag.graph_version)
+        await self.events.create(run_id, input_hash, self.settings.agentic_rag.graph_version)
         owner = f"stream-{uuid.uuid4().hex}"
-        if not self.events.acquire(run_id, owner):
+        if not await self.events.acquire(run_id, owner):
             raise RuntimeError("Diagnosis run is already active")
         self._background_tasks[run_id] = asyncio.create_task(
             self._background_deep(
@@ -410,7 +439,8 @@ class DiagnosisService:
 
     async def resume_stream(self, run_id: str, request: DiagnosisRequest) -> str:
         await self.start()
-        record = self.events.get(run_id)
+        request = await self._prepare_request(request)
+        record = await self.events.get(run_id)
         if record is None:
             raise KeyError(run_id)
         if record.status == "expired":
@@ -428,7 +458,7 @@ class DiagnosisService:
         if active is not None and not active.done():
             return run_id
         owner = f"resume-{uuid.uuid4().hex}"
-        if not self.events.acquire(run_id, owner):
+        if not await self.events.acquire(run_id, owner):
             raise RuntimeError("Diagnosis run is already active")
         route = RouteDecision(depth="deep", reason_codes=["CHECKPOINT_RESUME"])
         self._background_tasks[run_id] = asyncio.create_task(
@@ -479,8 +509,8 @@ class DiagnosisService:
             except Exception:
                 return
 
-    def get_stream_result(self, run_id: str) -> DiagnosisResult | None:
-        payload = self.events.result(run_id)
+    async def get_stream_result(self, run_id: str) -> DiagnosisResult | None:
+        payload = await self.events.result(run_id)
         return DiagnosisResult.model_validate(payload) if payload else None
 
     def _deep_initial_state(
@@ -526,16 +556,39 @@ class DiagnosisService:
         }
 
     @staticmethod
-    def _retrieval_query(request: DiagnosisRequest, incident_clues: list[str]) -> str:
-        retrieval_query = request.question
-        if incident_clues:
-            retrieval_query = f"{request.question}\n故障信号：{' '.join(incident_clues)}"
-        if request.products or request.product_versions:
-            retrieval_query += (
-                f"\n目标产品：{' '.join(request.products)} "
-                f"目标版本：{' '.join(request.product_versions)}"
-            )
-        return retrieval_query
+    def _scope(request: DiagnosisRequest) -> RetrievalScope:
+        return RetrievalScope(
+            products=list(request.products),
+            product_versions=list(request.product_versions),
+        )
+
+    def _retrieval_query(self, request: DiagnosisRequest, incident_clues: list[str]) -> str:
+        extra = f"故障信号：{' '.join(incident_clues)}" if incident_clues else ""
+        return bound_internal_query(
+            request.question,
+            extra=extra,
+            guard=self.rewriter.guard,
+            tokenizer=self.rewriter.tokenizer,
+        )
+
+    async def _prepare_request(self, request: DiagnosisRequest) -> DiagnosisRequest:
+        sanitized = (
+            self._redact_request(request) if self.settings.redact_incident_inputs else request
+        )
+        return await self._classify_raw_input(sanitized)
+
+    def _redact_request(self, request: DiagnosisRequest) -> DiagnosisRequest:
+        return request.model_copy(
+            update={
+                "question": redact_question(request.question),
+                "raw_input": redact_secrets(request.raw_input) if request.raw_input else None,
+                "artifacts": IncidentArtifacts(
+                    logs=[redact_secrets(item) for item in request.artifacts.logs],
+                    yaml=[redact_secrets(item) for item in request.artifacts.yaml],
+                    events=[redact_secrets(item) for item in request.artifacts.events],
+                ),
+            }
+        )
 
     def _input_hash(self, request: DiagnosisRequest) -> str:
         artifacts: list[dict[str, object]] = []
@@ -559,7 +612,7 @@ class DiagnosisService:
                     }
                 )
         manifest = {
-            "version": "incident-redaction-v1",
+            "version": REDACTION_POLICY_VERSION,
             "question": request.question,
             "force_depth": request.force_depth,
             "products": request.products,
@@ -572,7 +625,27 @@ class DiagnosisService:
         }
         return sha256_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True))
 
-    def _graph_start_run(
+    async def _classify_raw_input(self, request: DiagnosisRequest) -> DiagnosisRequest:
+        if not request.raw_input:
+            return request
+        classified = await self.incident_classifier.classify(request.raw_input)
+        question = classified.question or request.question
+        # Keep the untouched original as a searchable incident attachment when
+        # automatic classification cannot confidently split it into blocks.
+        if not any((classified.logs, classified.yaml, classified.events)):
+            classified.logs = [request.raw_input]
+        return request.model_copy(
+            update={
+                "question": question,
+                "artifacts": IncidentArtifacts(
+                    logs=classified.logs,
+                    yaml=classified.yaml,
+                    events=classified.events,
+                ),
+            }
+        )
+
+    async def _graph_start_run(
         self,
         run_id: str,
         question: str,
@@ -580,7 +653,7 @@ class DiagnosisService:
         variants: list[QueryVariant],
         overrides: dict[str, Any],
     ) -> None:
-        self._start_run(
+        await self._start_run(
             run_id,
             question,
             RouteDecision.model_validate(route),
@@ -684,7 +757,7 @@ class DiagnosisService:
         artifact_kinds: list[str] = [str(document.kind) for document in documents]
         return candidates[:20], artifact_kinds, list(dict.fromkeys(clues))[:20]
 
-    def _start_run(
+    async def _start_run(
         self,
         run_id: str,
         question: str,
@@ -692,7 +765,7 @@ class DiagnosisService:
         variants: list[QueryVariant],
         model_overrides: dict[ModelRole, ModelOverride] | None = None,
     ) -> None:
-        source_versions = self.database.fetch_all(
+        source_versions = await self.database.fetch_all(
             "SELECT id, content_sha256, commit_sha FROM source_versions ORDER BY id"
         )
         corpus_snapshot = sha256_text(
@@ -702,11 +775,14 @@ class DiagnosisService:
                 sort_keys=True,
             )
         )
-        self.database.execute(
+        await self.database.execute(
             """
             INSERT INTO query_runs(
                 id, query_text, query_language, route, status, config_json, started_at
-            ) VALUES (?, ?, ?, ?, 'running', ?, ?)
+            ) VALUES (
+                :run_id, :question, :language, :route, 'running',
+                CAST(:config AS jsonb), :started_at
+            )
             ON CONFLICT(id) DO UPDATE SET
                 query_text=excluded.query_text,
                 query_language=excluded.query_language,
@@ -715,66 +791,69 @@ class DiagnosisService:
                 config_json=excluded.config_json,
                 error=NULL
             """,
-            (
-                run_id,
-                question,
-                "zh-CN" if any("\u4e00" <= char <= "\u9fff" for char in question) else "en",
-                route.depth,
-                json.dumps(
-                    {
-                        "route_reasons": route.reason_codes,
-                        "retrieval": self.settings.retrieval.model_dump(),
-                        "planner": self.settings.planner.model_dump(),
-                        "lightrag": {
-                            "version": LIGHTRAG_VERSION,
-                            "commit": LIGHTRAG_COMMIT,
-                        },
-                        "model_roles": self._model_role_catalog(),
-                        "reranker_model": self.settings.reranker.model,
-                        "corpus_snapshot_sha256": corpus_snapshot,
-                        "query_variants": [variant.model_dump() for variant in variants],
-                        "model_overrides": {
-                            role: choice.model_dump()
-                            for role, choice in (model_overrides or {}).items()
-                        },
+            {
+                "run_id": run_id,
+                "question": question,
+                "language": "zh-CN"
+                if any("\u4e00" <= char <= "\u9fff" for char in question)
+                else "en",
+                "route": route.depth,
+                "config": json.dumps({
+                    "route_reasons": route.reason_codes,
+                    "retrieval": self.settings.retrieval.model_dump(),
+                    "planner": self.settings.planner.model_dump(),
+                    "lightrag": {
+                        "version": LIGHTRAG_VERSION,
+                        "commit": LIGHTRAG_COMMIT,
                     },
-                    sort_keys=True,
-                ),
-                datetime.now(UTC).isoformat(),
-            ),
+                    "model_roles": self._model_role_catalog(),
+                    "reranker_model": self.settings.reranker.model,
+                    "corpus_snapshot_sha256": corpus_snapshot,
+                    "query_variants": [variant.model_dump() for variant in variants],
+                    "model_overrides": {
+                        role: choice.model_dump()
+                        for role, choice in (model_overrides or {}).items()
+                    },
+                }, ensure_ascii=False, sort_keys=True),
+                "started_at": datetime.now(UTC),
+            },
         )
 
     def _model_role_catalog(self) -> dict[str, object]:
-        if self.settings.model_gateway.enabled:
-            return self.settings.model_gateway.safe_catalog()
-        if self.settings.llm.enabled:
-            return {
-                "answer": [{"provider": "legacy", "model": self.settings.llm.model}],
-                "rewrite": [{"provider": "legacy", "model": self.settings.llm.model}],
-            }
-        return {}
+        return self.settings.model_gateway.safe_catalog()
 
-    def _persist_model_trace(
+    async def _persist_model_trace(
         self, run_id: str, model_trace: list[ModelCallTrace]
     ) -> None:
-        row = self.database.fetch_one(
-            "SELECT config_json FROM query_runs WHERE id = ?", (run_id,)
+        row = await self.database.fetch_one(
+            "SELECT config_json FROM query_runs WHERE id = :run_id", {"run_id": run_id}
         )
         if row is None:
             return
-        try:
-            config = json.loads(str(row["config_json"]))
-        except (TypeError, json.JSONDecodeError):
-            config = {}
-        if not isinstance(config, dict):
-            config = {}
+        raw_config = row["config_json"]
+        config = dict(raw_config) if isinstance(raw_config, dict) else {}
         config["model_trace"] = [trace.model_dump(mode="json") for trace in model_trace]
-        self.database.execute(
-            "UPDATE query_runs SET config_json = ? WHERE id = ?",
-            (json.dumps(config, ensure_ascii=False, sort_keys=True), run_id),
+        await self.database.execute(
+            "UPDATE query_runs SET config_json = CAST(:config AS jsonb) WHERE id = :run_id",
+            {"config": json.dumps(config, ensure_ascii=False, sort_keys=True), "run_id": run_id},
         )
 
-    def _persist_result(
+    async def _persist_snapshot(self, run_id: str, result: dict[str, Any]) -> None:
+        """Keep the complete API result with the durable run metadata for history reloads."""
+        row = await self.database.fetch_one(
+            "SELECT config_json FROM query_runs WHERE id = :run_id", {"run_id": run_id}
+        )
+        if row is None:
+            return
+        raw_config = row["config_json"]
+        config = dict(raw_config) if isinstance(raw_config, dict) else {}
+        config["result"] = result
+        await self.database.execute(
+            "UPDATE query_runs SET config_json = CAST(:config AS jsonb) WHERE id = :run_id",
+            {"config": json.dumps(config, ensure_ascii=False, sort_keys=True), "run_id": run_id},
+        )
+
+    async def _persist_result(
         self,
         run_id: str,
         bundle: RetrievalBundle,
@@ -782,108 +861,163 @@ class DiagnosisService:
         graph: EvidenceGraph,
         elapsed_ms: int,
     ) -> None:
-        with self.database.transaction() as connection:
-            connection.execute("DELETE FROM evidence_edges WHERE run_id=?", (run_id,))
-            connection.execute("DELETE FROM evidence_nodes WHERE run_id=?", (run_id,))
-            connection.execute("DELETE FROM citations WHERE run_id=?", (run_id,))
-            connection.execute("DELETE FROM claims WHERE run_id=?", (run_id,))
-            connection.execute("DELETE FROM retrieval_hits WHERE run_id=?", (run_id,))
-            for candidate in bundle.candidates:
-                connection.execute(
-                    """
-                    INSERT INTO retrieval_hits(
-                        run_id, section_id, retriever, query_variant, rank,
-                        raw_score, fused_score, rerank_score, metadata_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        run_id,
-                        candidate.section_id,
-                        candidate.retriever,
-                        candidate.query_variant_id,
-                        candidate.rank,
-                        candidate.raw_score,
-                        candidate.fused_score,
-                        candidate.rerank_score,
-                        json.dumps(candidate.metadata, ensure_ascii=False, sort_keys=True),
-                    ),
+        async with self.database.transaction() as connection:
+            for table in (
+                "evidence_edges",
+                "evidence_nodes",
+                "citations",
+                "claims",
+                "retrieval_hits",
+            ):
+                await self.database.execute(
+                    f"DELETE FROM {table} WHERE run_id=:run_id",
+                    {"run_id": run_id},
+                    connection=connection,
                 )
-            for claim in answer.claims:
-                connection.execute(
-                    "INSERT INTO claims(id, run_id, category, text, status, major, confidence) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        claim.id,
-                        run_id,
-                        claim.category,
-                        claim.text,
-                        claim.status,
-                        int(claim.major),
-                        claim.confidence,
-                    ),
+            await self.database.execute_many(
+                """
+                INSERT INTO retrieval_hits(
+                    run_id, section_id, retriever, query_variant, rank,
+                    raw_score, fused_score, rerank_score, metadata_json
+                ) VALUES (
+                    :run_id, :section_id, :retriever, :query_variant, :rank,
+                    :raw_score, :fused_score, :rerank_score, CAST(:metadata AS jsonb)
                 )
-            for citation in answer.citations:
-                connection.execute(
-                    """
-                    INSERT INTO citations(
-                        id, run_id, claim_id, evidence_id, section_id, evidence_kind,
-                        title, source_url, source_anchor, language, product_version,
-                        commit_sha, license_id, quote, quote_start, quote_end,
-                        content_sha256, verified
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        citation.id,
-                        run_id,
-                        citation.claim_id,
-                        citation.evidence_id,
-                        citation.section_id,
-                        citation.evidence_kind,
-                        citation.title,
-                        citation.source_url,
-                        citation.source_anchor,
-                        citation.language,
-                        citation.product_version,
-                        citation.commit_sha,
-                        citation.license_id,
-                        citation.quote,
-                        citation.quote_start,
-                        citation.quote_end,
-                        citation.content_sha256,
-                        int(citation.verified),
-                    ),
+                """,
+                [
+                    {
+                        "run_id": run_id,
+                        "section_id": candidate.section_id,
+                        "retriever": candidate.retriever,
+                        "query_variant": candidate.query_variant_id,
+                        "rank": candidate.rank,
+                        "raw_score": candidate.raw_score,
+                        "fused_score": candidate.fused_score,
+                        "rerank_score": candidate.rerank_score,
+                        "metadata": json.dumps(
+                            candidate.metadata,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        ),
+                    }
+                    for candidate in bundle.candidates
+                ],
+                connection=connection,
+            )
+            await self.database.execute_many(
+                """
+                INSERT INTO claims(
+                    id, run_id, category, text, status, major, confidence, support_reason
                 )
-            for node in graph.nodes:
-                connection.execute(
-                    "INSERT INTO evidence_nodes(id, run_id, node_type, label, data_json) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (
-                        node.id,
-                        run_id,
-                        node.node_type,
-                        node.label,
-                        json.dumps(node.data, ensure_ascii=False),
-                    ),
+                VALUES (
+                    :id, :run_id, :category, :text, :status, :major, :confidence, :support_reason
                 )
-            for edge in graph.edges:
-                connection.execute(
-                    """
-                    INSERT INTO evidence_edges(
-                        id, run_id, source_node_id, target_node_id, edge_type, data_json
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        edge.id,
-                        run_id,
-                        edge.source,
-                        edge.target,
-                        edge.edge_type,
-                        json.dumps(edge.data, ensure_ascii=False),
-                    ),
+                """,
+                [
+                    {
+                        "id": claim.id,
+                        "run_id": run_id,
+                        "category": claim.category,
+                        "text": claim.text,
+                        "status": claim.status,
+                        "major": claim.major,
+                        "confidence": claim.confidence,
+                        "support_reason": claim.support_reason,
+                    }
+                    for claim in answer.claims
+                ],
+                connection=connection,
+            )
+            await self.database.execute_many(
+                """
+                INSERT INTO citations(
+                    id, run_id, claim_id, evidence_id, section_id, evidence_kind,
+                    title, source_url, source_anchor, language, product_version,
+                    commit_sha, license_id, quote, quote_start, quote_end,
+                    content_sha256, verified, hash_verified, quote_located, support_status
+                ) VALUES (
+                    :id, :run_id, :claim_id, :evidence_id, :section_id, :evidence_kind,
+                    :title, :source_url, :source_anchor, :language, :product_version,
+                    :commit_sha, :license_id, :quote, :quote_start, :quote_end,
+                    :content_sha256, :verified, :hash_verified, :quote_located, :support_status
                 )
-            connection.execute(
-                "UPDATE query_runs SET status='completed', finished_at=?, elapsed_ms=? WHERE id=?",
-                (datetime.now(UTC).isoformat(), elapsed_ms, run_id),
+                """,
+                [
+                    {
+                        "id": citation.id,
+                        "run_id": run_id,
+                        "claim_id": citation.claim_id,
+                        "evidence_id": citation.evidence_id,
+                        "section_id": citation.section_id,
+                        "evidence_kind": citation.evidence_kind,
+                        "title": citation.title,
+                        "source_url": citation.source_url,
+                        "source_anchor": citation.source_anchor,
+                        "language": citation.language,
+                        "product_version": citation.product_version,
+                        "commit_sha": citation.commit_sha,
+                        "license_id": citation.license_id,
+                        "quote": citation.quote,
+                        "quote_start": citation.quote_start,
+                        "quote_end": citation.quote_end,
+                        "content_sha256": citation.content_sha256,
+                        "verified": citation.verified,
+                        "hash_verified": citation.hash_verified,
+                        "quote_located": citation.quote_located,
+                        "support_status": citation.support_status,
+                    }
+                    for citation in answer.citations
+                ],
+                connection=connection,
+            )
+            await self.database.execute_many(
+                """
+                INSERT INTO evidence_nodes(id, run_id, node_type, label, data_json)
+                VALUES (:id, :run_id, :node_type, :label, CAST(:data AS jsonb))
+                """,
+                [
+                    {
+                        "id": node.id,
+                        "run_id": run_id,
+                        "node_type": node.node_type,
+                        "label": node.label,
+                        "data": json.dumps(node.data, ensure_ascii=False, sort_keys=True),
+                    }
+                    for node in graph.nodes
+                ],
+                connection=connection,
+            )
+            await self.database.execute_many(
+                """
+                INSERT INTO evidence_edges(
+                    id, run_id, source_node_id, target_node_id, edge_type, data_json
+                ) VALUES (:id, :run_id, :source, :target, :edge_type, CAST(:data AS jsonb))
+                """,
+                [
+                    {
+                        "id": edge.id,
+                        "run_id": run_id,
+                        "source": edge.source,
+                        "target": edge.target,
+                        "edge_type": edge.edge_type,
+                        "data": json.dumps(edge.data, ensure_ascii=False, sort_keys=True),
+                    }
+                    for edge in graph.edges
+                ],
+                connection=connection,
+            )
+            await self.database.execute(
+                """
+                UPDATE query_runs
+                SET status='completed', finished_at=:finished_at, elapsed_ms=:elapsed_ms
+                WHERE id=:run_id
+                """,
+                {
+                    "run_id": run_id,
+                    "finished_at": datetime.now(UTC),
+                    "elapsed_ms": elapsed_ms,
+                },
+                connection=connection,
             )
 
 

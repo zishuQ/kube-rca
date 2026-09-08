@@ -1,11 +1,14 @@
 .env
 .venv/
 __pycache__/
+build/
+*.egg-info/
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 data/
+runtime/
 htmlcov/
 .coverage
 web/node_modules/
@@ -18,6 +21,5 @@ pytest-of-root/
 .build-check*/
 .final-build-check*/
 .wheel-*/
-.wheel-smoke.sqlite3
 web/vite.config.js
 web/vite.config.d.ts

@@ -27,6 +27,8 @@ def reciprocal_rank_fusion(
     scores: dict[str, float] = defaultdict(float)
     representatives: dict[str, Candidate] = {}
     source_ranks: dict[str, dict[str, int]] = defaultdict(dict)
+    intent_hits: dict[str, set[str]] = defaultdict(set)
+    direct_hits: dict[str, bool] = defaultdict(bool)
     first_seen: dict[str, int] = {}
     streams: dict[str, list[tuple[int, int, Candidate]]] = defaultdict(list)
 
@@ -34,6 +36,14 @@ def reciprocal_rank_fusion(
         source = f"{candidate.retriever}:{candidate.query_variant_id}"
         streams[source].append((candidate.rank, seen_index, candidate))
         first_seen.setdefault(candidate.section_id, seen_index)
+        raw_intents = candidate.metadata.get(
+            "intent_hits", candidate.metadata.get("intents", [])
+        )
+        if isinstance(raw_intents, list):
+            intent_hits[candidate.section_id].update(str(item) for item in raw_intents)
+        direct_hits[candidate.section_id] = direct_hits[candidate.section_id] or bool(
+            candidate.metadata.get("direct_retrieval", candidate.retriever != "lightrag_hyde")
+        )
 
     for source, stream in streams.items():
         unique_sections: dict[str, tuple[int, int, Candidate]] = {}
@@ -61,6 +71,9 @@ def reciprocal_rank_fusion(
                     "metadata": {
                         **representative.metadata,
                         "rrf_sources": source_ranks[section_id],
+                        "intent_hits": sorted(intent_hits[section_id]),
+                        "intents": sorted(intent_hits[section_id]),
+                        "direct_retrieval": direct_hits[section_id],
                     },
                 }
             )

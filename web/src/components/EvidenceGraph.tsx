@@ -2,11 +2,12 @@ import type { Core, EdgeSingular, ElementDefinition, NodeSingular } from "cytosc
 import { Focus, Network, Route, Search, ZoomIn, ZoomOut } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import type { EvidenceEdge, EvidenceNode } from "../api/types";
+import type { EvidenceEdge, EvidenceNode, RetrievalEvent } from "../api/types";
 
 interface Props {
   nodes: EvidenceNode[];
   edges: EvidenceEdge[];
+  retrievalTrace?: RetrievalEvent[];
 }
 
 type GraphView = "conclusion" | "retrieval" | "entities";
@@ -38,34 +39,50 @@ const colors: Record<EvidenceNode["node_type"], string> = {
 };
 
 const views = [
-  { id: "conclusion", label: "结论链", icon: Search },
+  { id: "conclusion", label: "答案摘要图", icon: Search },
   { id: "retrieval", label: "检索过程", icon: Route },
   { id: "entities", label: "实体关系", icon: Network }
 ] as const;
 
 const entityEdges = new Set([
-  "ABOUT",
   "RESOURCE_IS_KIND",
   "RESOURCE_IN_NAMESPACE",
-  "RESOURCE_HAS_CONFIGURATION",
-  "ERROR_AFFECTS_RESOURCE",
-  "COMMAND_OPERATES_ON_KIND"
+  "HAS_CONFIGURATION",
+  "EMITS_SIGNAL",
+  "AFFECTS",
+  "REQUIRES",
+  "RESOLVED_BY"
 ]);
 
-export function EvidenceGraph({ nodes, edges }: Props) {
+function defaultGraphView(edges: EvidenceEdge[]): GraphView {
+  return edges.some((edge) => entityEdges.has(edge.edge_type)) ? "entities" : "conclusion";
+}
+
+export function EvidenceGraph({ nodes, edges, retrievalTrace = [] }: Props) {
   const element = useRef<HTMLDivElement>(null);
   const instance = useRef<Core | null>(null);
-  const [view, setView] = useState<GraphView>("conclusion");
+  const [view, setView] = useState<GraphView>(() => defaultGraphView(edges));
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [nodeLabels, setNodeLabels] = useState<RenderedNodeLabel[]>([]);
   const [edgeLabels, setEdgeLabels] = useState<RenderedEdgeLabel[]>([]);
 
-  const graph = useMemo(() => filterGraph(nodes, edges, view), [nodes, edges, view]);
+  const graphData = useMemo(
+    () => withActualRetrievalEvents(nodes, edges, retrievalTrace),
+    [nodes, edges, retrievalTrace]
+  );
+  const graph = useMemo(
+    () => filterGraph(graphData.nodes, graphData.edges, view),
+    [graphData, view]
+  );
   const selectedNode = graph.nodes.find((node) => node.id === selectedId) ?? null;
 
   useEffect(() => {
     setSelectedId(null);
   }, [view]);
+
+  useEffect(() => {
+    setView(defaultGraphView(graphData.edges));
+  }, [graphData.edges]);
 
   useEffect(() => {
     if (!graph.nodes.length || !element.current) return;
@@ -98,9 +115,9 @@ export function EvidenceGraph({ nodes, edges }: Props) {
       const { default: cytoscape } = await import("cytoscape");
       if (cancelled || !element.current) return;
       instance.current?.destroy();
-      const layout = view === "entities" && !compact
-        ? { name: "cose", animate: false, fit: true, padding: compact ? 24 : 36, nodeRepulsion: 11_000 }
-        : { name: "preset", fit: true, padding: compact ? 24 : 36 };
+      // Positions are intentionally deterministic: relationship meaning is
+      // easier to scan in grouped columns than in a force-directed cluster.
+      const layout = { name: "preset", fit: true, padding: compact ? 24 : 36 };
       const next = cytoscape({
         container: element.current,
         elements,
@@ -259,6 +276,21 @@ export function EvidenceGraph({ nodes, edges }: Props) {
             <button type="button" title="缩小" onClick={() => instance.current?.zoom(instance.current.zoom() / 1.2)}><ZoomOut size={16} /></button>
             <button type="button" title="适配画布" onClick={() => instance.current?.fit(undefined, 36)}><Focus size={16} /></button>
           </div>
+          {view === "entities" && graph.edges.length > 0 && (
+            <div className="entity-relation-list" aria-label="实体关系明细">
+              <div className="entity-relation-list__heading">关系明细 <span>点击节点可查看资料</span></div>
+              {graph.edges.slice(0, 14).map((edge) => {
+                const source = graph.nodes.find((node) => node.id === edge.source);
+                const target = graph.nodes.find((node) => node.id === edge.target);
+                if (!source || !target) return null;
+                return (
+                  <button type="button" className="entity-relation" key={edge.id} onClick={() => setSelectedId(target.id)}>
+                    <strong>{source.label}</strong><span>{edgeLabel(edge.edge_type)}</span><strong>{target.label}</strong>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {selectedNode && (
@@ -287,6 +319,75 @@ function filterGraph(nodes: EvidenceNode[], edges: EvidenceEdge[], view: GraphVi
   if (view === "conclusion") return conclusionGraph(nodes, edges);
   if (view === "retrieval") return retrievalGraph(nodes, edges);
   return entityGraph(nodes, edges);
+}
+
+const retrieverByAction: Record<string, string> = {
+  SEARCH_BM25: "bm25",
+  SEARCH_LIGHTRAG_MIX: "lightrag_mix",
+  SEARCH_LIGHTRAG_LOCAL: "lightrag_local",
+  SEARCH_LIGHTRAG_GLOBAL: "lightrag_global",
+  SEARCH_LIGHTRAG_HYBRID: "lightrag_hybrid",
+  SEARCH_LIGHTRAG_NAIVE: "lightrag_naive",
+  SEARCH_LIGHTRAG_HYDE: "lightrag_hyde",
+  FOLLOW_ALIGNED_SECTION: "alignment"
+};
+
+const retrievalLabels: Record<string, string> = {
+  SEARCH_BM25: "关键词资料检索",
+  SEARCH_LIGHTRAG_MIX: "语义与关系资料检索",
+  SEARCH_LIGHTRAG_LOCAL: "故障实体关联检索",
+  SEARCH_LIGHTRAG_GLOBAL: "影响范围与处置检索",
+  SEARCH_LIGHTRAG_HYBRID: "局部与全局关系检索",
+  SEARCH_LIGHTRAG_NAIVE: "语义相似资料检索",
+  SEARCH_LIGHTRAG_HYDE: "缺口语义扩展检索",
+  FOLLOW_ALIGNED_SECTION: "多语言资料补充"
+};
+
+function withActualRetrievalEvents(
+  nodes: EvidenceNode[], edges: EvidenceEdge[], trace: RetrievalEvent[]
+) {
+  const query = nodes.find((node) => node.node_type === "query");
+  const retainedNodes = nodes.filter((node) => node.node_type !== "plan");
+  const retainedEdges = edges.filter((edge) => !["PLANS", "FOLLOWS", "RETURNS"].includes(edge.edge_type));
+  if (!query || trace.length === 0) return { nodes: retainedNodes, edges: retainedEdges };
+
+  const evidenceNodes = retainedNodes.filter((node) => ["evidence", "symptom"].includes(node.node_type));
+  const generatedNodes: EvidenceNode[] = [];
+  const generatedEdges: EvidenceEdge[] = [];
+  trace.forEach((event, index) => {
+    const retriever = retrieverByAction[event.action];
+    if (!retriever || event.status !== "ok") return;
+    const id = `actual-retrieval-${index}`;
+    generatedNodes.push({
+      id,
+      node_type: "plan",
+      label: retrievalNodeLabel(event),
+      data: {
+        action: event.action,
+        query: event.query,
+        variant_id: event.variant_id,
+        result_count: event.result_count,
+        elapsed_ms: event.elapsed_ms,
+        reason_code: event.reason_code
+      }
+    });
+    generatedEdges.push({ id: `${id}-executed`, source: query.id, target: id, edge_type: "PLANS", data: {} });
+    evidenceNodes
+      .filter((node) => (
+        node.data.retriever === retriever
+        && (!node.data.query_variant_id || node.data.query_variant_id === event.variant_id)
+      ))
+      .forEach((node) => generatedEdges.push({
+        id: `${id}-returned-${node.id}`, source: id, target: node.id, edge_type: "RETURNS", data: {}
+      }));
+  });
+  return { nodes: [...retainedNodes, ...generatedNodes], edges: [...retainedEdges, ...generatedEdges] };
+}
+
+function retrievalNodeLabel(event: RetrievalEvent): string {
+  const query = event.query.replace(/\s+/g, " ").trim();
+  if (!query) return `${retrievalLabels[event.action]}（命中 ${event.result_count}）`;
+  return `${retrievalLabels[event.action]}：${query.slice(0, 42)}（命中 ${event.result_count}）`;
 }
 
 function conclusionGraph(nodes: EvidenceNode[], edges: EvidenceEdge[]) {
@@ -326,8 +427,7 @@ function conclusionGraph(nodes: EvidenceNode[], edges: EvidenceEdge[]) {
 function retrievalGraph(nodes: EvidenceNode[], edges: EvidenceEdge[]) {
   const query = nodes.find((node) => node.node_type === "query");
   const plans = nodes
-    .filter((node) => node.node_type === "plan")
-    .sort((left, right) => planNumber(left.label) - planNumber(right.label));
+    .filter((node) => node.node_type === "plan");
   const returnedIds = new Set(
     edges.filter((edge) => edge.edge_type === "RETURNS").map((edge) => edge.target)
   );
@@ -335,35 +435,41 @@ function retrievalGraph(nodes: EvidenceNode[], edges: EvidenceEdge[]) {
   const visibleNodes = [query, ...plans, ...returned].filter(
     (node): node is EvidenceNode => Boolean(node)
   );
-  const chain: EvidenceEdge[] = [];
-  if (query && plans[0]) chain.push(presentationEdge(query.id, plans[0].id, "STARTS"));
-  plans.slice(1).forEach((node, index) => {
-    chain.push(presentationEdge(plans[index].id, node.id, "FOLLOWS"));
-  });
-  const tail = plans.at(-1) ?? query;
-  if (tail) returned.forEach((node) => chain.push(presentationEdge(tail.id, node.id, "RETURNS")));
-  return { nodes: visibleNodes, edges: chain };
+  const ids = new Set(visibleNodes.map((node) => node.id));
+  // These edges originate in the backend's completed retrieval events. The
+  // UI never turns independent calls into a fictional sequential workflow.
+  const actualEdges = edges.filter((edge) => (
+    ["PLANS", "RETURNS"].includes(edge.edge_type)
+    && ids.has(edge.source)
+    && ids.has(edge.target)
+  ));
+  return { nodes: visibleNodes, edges: actualEdges };
 }
 
 function entityGraph(nodes: EvidenceNode[], edges: EvidenceEdge[]) {
-  const symptoms = nodes.filter((node) => node.node_type === "symptom");
-  const roots = symptoms.length
-    ? symptoms
-    : nodes.filter((node) => node.node_type === "evidence");
-  const rootIds = new Set(roots.map((node) => node.id));
-  const directEdges = edges.filter((edge) => (
-    entityEdges.has(edge.edge_type) && (rootIds.has(edge.source) || rootIds.has(edge.target))
+  const nativeEdges = edges.filter((edge) => entityEdges.has(edge.edge_type));
+  if (!nativeEdges.length) return { nodes: [], edges: [] };
+  const nodeById = new Map(nodes.map((node) => [node.id, node]));
+  const degree = new Map<string, number>();
+  nativeEdges.forEach((edge) => {
+    degree.set(edge.source, (degree.get(edge.source) ?? 0) + 1);
+    degree.set(edge.target, (degree.get(edge.target) ?? 0) + 1);
+  });
+  const ids = new Set(
+    nodes.filter((node) => node.node_type === "entity")
+      .sort((left, right) => (degree.get(right.id) ?? 0) - (degree.get(left.id) ?? 0))
+      .slice(0, 14).map((node) => node.id)
+  );
+  const selectedEdges = nativeEdges.filter((edge) => ids.has(edge.source) && ids.has(edge.target));
+  const provenanceEdges = edges.filter((edge) => (
+    edge.edge_type === "ABOUT"
+    && ids.has(edge.target)
+    && ["evidence", "symptom"].includes(nodeById.get(edge.source)?.node_type ?? "")
   ));
-  const ids = new Set([
-    ...rootIds,
-    ...directEdges.flatMap((edge) => [edge.source, edge.target])
-  ]);
-  const visibleEdges = edges.filter((edge) => (
-    entityEdges.has(edge.edge_type) && ids.has(edge.source) && ids.has(edge.target)
-  ));
+  provenanceEdges.forEach((edge) => ids.add(edge.source));
   return {
     nodes: nodes.filter((node) => ids.has(node.id)),
-    edges: visibleEdges
+    edges: [...selectedEdges, ...provenanceEdges]
   };
 }
 
@@ -399,7 +505,7 @@ function layeredPositions(
 ): Map<string, { x: number; y: number }> {
   const positions = new Map<string, { x: number; y: number }>();
   if (view === "entities") {
-    if (compact) positionEntityGroups(nodes, edges, positions);
+    positionEntityGroups(nodes, edges, positions, compact);
     return positions;
   }
   if (view === "retrieval") {
@@ -447,24 +553,23 @@ function positionConclusion(
 function positionEntityGroups(
   nodes: EvidenceNode[],
   edges: EvidenceEdge[],
-  positions: Map<string, { x: number; y: number }>
+  positions: Map<string, { x: number; y: number }>,
+  compact: boolean
 ) {
-  const roots = nodes.filter((node) => ["symptom", "evidence"].includes(node.node_type));
-  const byId = new Map(nodes.map((node) => [node.id, node]));
-  let y = 70;
-  roots.forEach((root) => {
-    positions.set(root.id, { x: 170, y });
-    const neighbors = edges
-      .filter((edge) => edge.source === root.id || edge.target === root.id)
-      .map((edge) => byId.get(edge.source === root.id ? edge.target : edge.source))
-      .filter((node): node is EvidenceNode => Boolean(node));
-    neighbors.forEach((node, index) => {
-      positions.set(node.id, {
-        x: index % 2 === 0 ? 95 : 245,
-        y: y + 104 + Math.floor(index / 2) * 90
-      });
+  const entities = nodes.filter((node) => node.node_type === "entity");
+  const columns = compact ? 2 : 3;
+  const xPositions = compact ? [100, 240] : [170, 400, 630];
+  entities.forEach((node, index) => {
+    positions.set(node.id, {
+      x: xPositions[index % columns],
+      y: 70 + Math.floor(index / columns) * 86
     });
-    y += 154 + Math.ceil(neighbors.length / 2) * 90;
+  });
+  nodes.filter((node) => ["symptom", "evidence"].includes(node.node_type)).forEach((node, index) => {
+    positions.set(node.id, {
+      x: compact ? 170 : 400,
+      y: 70 + Math.ceil(entities.length / columns) * 86 + 90 + index * 78
+    });
   });
 }
 
@@ -512,7 +617,7 @@ function distribute(
 
 function graphLabel(node: EvidenceNode): string {
   if (node.node_type === "query") return "诊断问题";
-  if (node.node_type === "plan") return node.label.replace("SEARCH_", "");
+  if (node.node_type === "plan") return node.label;
   if (node.node_type === "entity") {
     return node.label.length > 18 ? `${node.label.slice(0, 17)}…` : node.label;
   }
@@ -538,10 +643,6 @@ function edgeLabel(value: string): string {
     FOLLOWS: "下一步",
     RETURNS: "得到"
   }[value] ?? value;
-}
-
-function planNumber(label: string): number {
-  return Number.parseInt(label, 10) || Number.MAX_SAFE_INTEGER;
 }
 
 function nodeTypeLabel(type: EvidenceNode["node_type"]): string {

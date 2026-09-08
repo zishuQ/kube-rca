@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import operator
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Literal, TypedDict, cast
 
 from langgraph.graph import END, START, StateGraph
@@ -23,8 +23,15 @@ from cloud_diag.planner.grader import EvidenceGrade, EvidenceGrader
 from cloud_diag.provenance.source_registry import SourceRegistry
 from cloud_diag.providers.models import ModelCallTrace
 from cloud_diag.retrieval.engine import RetrievalEngine
-from cloud_diag.retrieval.models import Candidate, QueryVariant, RetrievalBundle, RetrievalEvent
+from cloud_diag.retrieval.models import (
+    Candidate,
+    DiagnosticIntent,
+    QueryVariant,
+    RetrievalBundle,
+    RetrievalEvent,
+)
 from cloud_diag.retrieval.rewrite import QueryRewriter
+from cloud_diag.retrieval.scope import RetrievalScope
 
 
 class CandidateReference(BaseModel):
@@ -61,7 +68,7 @@ class CandidateReference(BaseModel):
         )
 
 
-class RetrievalBatch(TypedDict):
+class RetrievalBatch(TypedDict, total=False):
     round: int
     action: str
     candidates: list[dict[str, Any]]
@@ -70,6 +77,7 @@ class RetrievalBatch(TypedDict):
     relationships: list[dict[str, Any]]
     degraded: bool
     elapsed_ms: int
+    evidence_coverage: dict[str, Any]
 
 
 class DeepRAGState(TypedDict, total=False):
@@ -83,13 +91,17 @@ class DeepRAGState(TypedDict, total=False):
     input_hash: str
     model_overrides: dict[str, Any]
     variants: list[dict[str, Any]]
+    active_variants: list[dict[str, Any]]
+    required_intents: list[str]
     candidate_refs: list[dict[str, Any]]
     final_candidate_refs: list[dict[str, Any]]
+    final_retrieval_trace: list[dict[str, Any]]
     retrieval_batches: Annotated[list[RetrievalBatch], operator.add]
     processed_batch_count: int
     retrieval_round: int
     new_candidate_count: int
     evidence_grade: dict[str, Any]
+    evidence_coverage: dict[str, Any]
     followup: dict[str, Any]
     action_history: list[str]
     planner_steps: list[dict[str, Any]]
@@ -99,6 +111,7 @@ class DeepRAGState(TypedDict, total=False):
     retrieval_tokens: int
     active_elapsed_ms: int
     degraded: bool
+    hyde_used: bool
     stop_reason: str
     entities: list[dict[str, Any]]
     relationships: list[dict[str, Any]]
@@ -121,12 +134,17 @@ class _BranchState(TypedDict):
     variant: dict[str, Any] | None
     candidate_refs: list[dict[str, Any]]
     remaining_ms: int | None
+    products: list[str]
+    product_versions: list[str]
 
 
-StartRun = Callable[[str, str, dict[str, Any], list[QueryVariant], dict[str, Any]], None]
-PersistResult = Callable[
-    [str, RetrievalBundle, DiagnosticAnswer, EvidenceGraph, int], None
+StartRun = Callable[
+    [str, str, dict[str, Any], list[QueryVariant], dict[str, Any]], Awaitable[None]
 ]
+PersistResult = Callable[
+    [str, RetrievalBundle, DiagnosticAnswer, EvidenceGraph, int], Awaitable[None]
+]
+PersistSnapshot = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 
 class DeepAgenticGraph:
@@ -148,6 +166,7 @@ class DeepAgenticGraph:
         events: AgentEventStore,
         start_run: StartRun,
         persist_result: PersistResult,
+        persist_snapshot: PersistSnapshot | None = None,
         kg_ready: bool,
     ) -> None:
         self.settings = settings
@@ -162,6 +181,9 @@ class DeepAgenticGraph:
         self.events = events
         self.start_run = start_run
         self.persist_result = persist_result
+        self.persist_snapshot = persist_snapshot
+        if not kg_ready:
+            raise RuntimeError("LightRAG graph is not ready; graph retrieval cannot start")
         self.kg_ready = kg_ready
         self.graph = self._build().compile(checkpointer=checkpointer)
 
@@ -242,7 +264,7 @@ class DeepAgenticGraph:
 
     async def _prepare(self, state: DeepRAGState) -> dict[str, Any]:
         started = time.monotonic()
-        self.events.emit(
+        await self.events.emit(
             state["run_id"],
             "run.started",
             {
@@ -266,6 +288,7 @@ class DeepAgenticGraph:
             "retrieval_tokens": 0,
             "active_elapsed_ms": self._elapsed(started),
             "degraded": False,
+            "hyde_used": False,
             "stop_reason": "",
             "entities": [],
             "relationships": [],
@@ -275,14 +298,14 @@ class DeepAgenticGraph:
         started = time.monotonic()
         variants = await self._rewrite_with_timeout(state, state["retrieval_query"])
         route = state["route"]
-        self.start_run(
+        await self.start_run(
             state["run_id"],
             state["question"],
             route,
             variants,
             state.get("model_overrides", {}),
         )
-        self.events.emit(
+        await self.events.emit(
             state["run_id"],
             "node.completed",
             {
@@ -294,13 +317,17 @@ class DeepAgenticGraph:
         )
         return {
             "variants": [item.model_dump(mode="json") for item in variants],
+            "active_variants": [item.model_dump(mode="json") for item in variants],
+            "required_intents": [item.intent for item in variants],
             "rewrite_calls": int(state.get("rewrite_calls", 0)) + 1,
             "active_elapsed_ms": int(state.get("active_elapsed_ms", 0))
             + self._elapsed(started),
         }
 
     def _dispatch_initial(self, state: DeepRAGState) -> list[Send]:
-        return self._search_sends(state, state.get("variants", []))
+        # The first deep round is deliberately direct-only: four intent
+        # variants x BM25 + LightRAG mix = exactly eight branches.
+        return self._search_sends(state, state.get("variants", []), include_hyde=False)
 
     async def _retrieve_branch(
         self, state: _BranchState, runtime: Runtime[DeepGraphContext]
@@ -309,27 +336,34 @@ class DeepAgenticGraph:
         action = state["action"]
         variant_payload = state.get("variant")
         variant = QueryVariant.model_validate(variant_payload) if variant_payload else None
-        existing = self._hydrate(
+        existing = await self._hydrate(
             state.get("candidate_refs", []), runtime.context["incident_candidates"]
         )
         try:
             async with optional_timeout(self._seconds(state["remaining_ms"])):
+                scope = self._scope(state)
                 if action == RetrievalAction.SEARCH_BM25 and variant is not None:
-                    bundle = await self.retrieval.search_bm25(variant)
+                    bundle = await self.retrieval.search_bm25(variant, scope=scope)
                 elif action in {
                     RetrievalAction.SEARCH_LIGHTRAG_MIX,
                     RetrievalAction.SEARCH_LIGHTRAG_NAIVE,
                     RetrievalAction.SEARCH_LIGHTRAG_LOCAL,
+                    RetrievalAction.SEARCH_LIGHTRAG_GLOBAL,
+                    RetrievalAction.SEARCH_LIGHTRAG_HYBRID,
                 } and variant is not None:
                     mode = cast(
-                        Literal["mix", "naive", "local"],
+                        Literal["mix", "naive", "local", "global", "hybrid"],
                         {
                             RetrievalAction.SEARCH_LIGHTRAG_MIX: "mix",
                             RetrievalAction.SEARCH_LIGHTRAG_NAIVE: "naive",
                             RetrievalAction.SEARCH_LIGHTRAG_LOCAL: "local",
+                            RetrievalAction.SEARCH_LIGHTRAG_GLOBAL: "global",
+                            RetrievalAction.SEARCH_LIGHTRAG_HYBRID: "hybrid",
                         }[cast(RetrievalAction, action)],
                     )
-                    bundle = await self.retrieval.search_lightrag(variant, mode)
+                    bundle = await self.retrieval.search_lightrag(variant, mode, scope=scope)
+                elif action == RetrievalAction.SEARCH_LIGHTRAG_HYDE and variant is not None:
+                    bundle = await self.retrieval.search_lightrag_hyde(variant, scope=scope)
                 elif action == RetrievalAction.FOLLOW_ALIGNED_SECTION:
                     bundle = await self.retrieval.aligned_candidates(existing)
                     bundle.trace.append(
@@ -342,8 +376,6 @@ class DeepAgenticGraph:
                             reason_code="CROSS_LANGUAGE_ALIGNMENT",
                         )
                     )
-                elif action == RetrievalAction.FOLLOW_ENTITY_RELATIONS:
-                    bundle = await self.retrieval.entity_related_candidates(existing)
                 else:
                     bundle = RetrievalBundle(candidates=[], degraded=True)
         except TimeoutError:
@@ -391,6 +423,11 @@ class DeepAgenticGraph:
             "entities": [_compact_entity(item) for item in bundle.entities],
             "relationships": [_compact_relationship(item) for item in bundle.relationships],
             "degraded": bundle.degraded,
+            "evidence_coverage": (
+                bundle.evidence_coverage.model_dump(mode="json")
+                if bundle.evidence_coverage
+                else cast(dict[str, Any], state.get("evidence_coverage", {}))
+            ),
             "elapsed_ms": self._elapsed(started),
         }
         return {"retrieval_batches": [batch]}
@@ -409,7 +446,7 @@ class DeepAgenticGraph:
             for reference in batch["candidates"]:
                 existing.setdefault(str(reference["section_id"]), reference)
         references = list(existing.values())
-        hydrated_new = self._hydrate(
+        hydrated_new = await self._hydrate(
             [item for batch in additions for item in batch["candidates"]],
             runtime.context["incident_candidates"],
         )
@@ -418,6 +455,9 @@ class DeepAgenticGraph:
         )
         degraded = bool(state.get("degraded")) or any(
             batch["degraded"] for batch in additions
+        )
+        hyde_used = bool(state.get("hyde_used")) or any(
+            batch["action"] == RetrievalAction.SEARCH_LIGHTRAG_HYDE.value for batch in additions
         )
         stop_reason = state.get("stop_reason", "")
         if token_count > self.planner_settings.deep_retrieval_tokens:
@@ -455,7 +495,7 @@ class DeepAgenticGraph:
         )
         new_count = len(existing) - before
         branch_elapsed = max((batch["elapsed_ms"] for batch in additions), default=0)
-        self.events.emit(
+        await self.events.emit(
             state["run_id"],
             "retrieval.completed",
             {
@@ -473,6 +513,7 @@ class DeepAgenticGraph:
             "new_candidate_count": new_count,
             "retrieval_tokens": token_count,
             "degraded": degraded,
+            "hyde_used": hyde_used,
             "stop_reason": stop_reason,
             "planner_steps": steps,
             "entities": entities,
@@ -484,21 +525,49 @@ class DeepAgenticGraph:
         self, state: DeepRAGState, runtime: Runtime[DeepGraphContext]
     ) -> dict[str, Any]:
         started = time.monotonic()
-        candidates = self._hydrate(
+        candidates = await self._hydrate(
             state.get("candidate_refs", []), runtime.context["incident_candidates"]
         )
+        # Assess the same reranked/coverage-selected set that will be used by
+        # the answer path. This makes follow-up decisions gap-driven instead
+        # of relying on pre-rerank candidate counts.
+        try:
+            assessed_bundle = await self.retrieval.finalize(
+                state["question"],
+                await self._hydrate_batches(state, runtime.context["incident_candidates"]),
+                degraded=bool(state.get("degraded")),
+                limit=self.retrieval.settings.deep_evidence_limit,
+                required_intents=cast(
+                    list[DiagnosticIntent], list(state.get("required_intents", []))
+                ),
+                required_retrievers=["bm25", "lightrag"],
+                scope=self._scope(state),
+            )
+            if assessed_bundle.candidates:
+                candidates = assessed_bundle.candidates
+            coverage = assessed_bundle.evidence_coverage
+        except (Exception, TypeError):
+            coverage = None
         allow_llm = int(state.get("control_calls", 0)) < self.settings.max_control_calls
         try:
             async with optional_timeout(self._remaining_seconds(state)):
                 grade = await self.grader.assess(
-                    state["question"], candidates, allow_llm=allow_llm
+                    state["question"],
+                    candidates,
+                    allow_llm=allow_llm,
+                    entities=state.get("entities", []),
+                    relationships=state.get("relationships", []),
                 )
         except TimeoutError:
             grade = await self.grader.assess(
-                state["question"], candidates, allow_llm=False
+                state["question"],
+                candidates,
+                allow_llm=False,
+                entities=state.get("entities", []),
+                relationships=state.get("relationships", []),
             )
         calls = int(state.get("control_calls", 0)) + int(grade.llm_used)
-        self.events.emit(
+        await self.events.emit(
             state["run_id"],
             "evidence.graded",
             {
@@ -506,14 +575,32 @@ class DeepAgenticGraph:
                 "retrieval_round": state["retrieval_round"],
                 "candidate_count": len(candidates),
                 "coverage": round(grade.coverage, 4),
+                "entity_coverage": round(grade.entity_coverage, 4),
+                "relationship_coverage": round(grade.relationship_coverage, 4),
+                "source_coverage": round(grade.source_coverage, 4),
+                "citation_coverage": round(grade.citation_coverage, 4),
+                "diversity": round(grade.diversity, 4),
+                "reason_codes": [*grade.reason_codes],
                 "score": round(grade.score, 4),
                 "verdict": grade.verdict,
-                "reason_codes": grade.reason_codes,
                 "elapsed_ms": self._elapsed(started),
             },
         )
         return {
             "evidence_grade": grade.model_dump(mode="json"),
+            "evidence_coverage": (
+                coverage.model_dump(mode="json")
+                if coverage
+                else {
+                "required_intents": [],
+                "covered_intents": [],
+                "missing_intents": [],
+                "required_retrievers": [],
+                "covered_retrievers": [],
+                "missing_retrievers": [],
+                "complete": True,
+                }
+            ),
             "control_calls": calls,
             "active_elapsed_ms": int(state.get("active_elapsed_ms", 0))
             + self._elapsed(started),
@@ -521,6 +608,11 @@ class DeepAgenticGraph:
 
     def _route_after_assessment(self, state: DeepRAGState) -> Literal["followup", "fuse"]:
         grade = EvidenceGrade.model_validate(state["evidence_grade"])
+        coverage = state.get("evidence_coverage", {})
+        if (coverage.get("missing_intents") or coverage.get("missing_retrievers")) and state.get(
+            "retrieval_round", 1
+        ) < self.settings.max_retrieval_rounds:
+            return "followup"
         timeout_ms = self.planner_settings.deep_timeout_ms
         budget_exhausted = (
             state["retrieval_round"] >= self.settings.max_retrieval_rounds
@@ -541,10 +633,43 @@ class DeepAgenticGraph:
     ) -> dict[str, Any]:
         started = time.monotonic()
         grade = EvidenceGrade.model_validate(state["evidence_grade"])
-        candidates = self._hydrate(
+        candidates = await self._hydrate(
             state.get("candidate_refs", []), runtime.context["incident_candidates"]
         )
+        missing_intents = [
+            str(item)
+            for item in state.get("evidence_coverage", {}).get("missing_intents", [])
+        ]
+        missing_retrievers = [
+            str(item)
+            for item in state.get("evidence_coverage", {}).get("missing_retrievers", [])
+        ]
         allow_llm = int(state.get("control_calls", 0)) < self.settings.max_control_calls
+        if missing_intents or missing_retrievers:
+            gap_terms = [*missing_intents, *missing_retrievers]
+            decision = FollowupDecision(
+                action=(
+                    FollowupAction.REFINE_QUERY
+                    if missing_intents
+                    else FollowupAction.RETRIEVE_MORE
+                ),
+                query=(
+                    f"{state['question']} {' '.join(gap_terms)} "
+                    "Kubernetes official evidence"
+                ) if missing_intents else None,
+                reason_code="MISSING_INTENT_GAP",
+            )
+            calls = int(state.get("control_calls", 0))
+            history = [*state.get("action_history", []), decision.signature]
+            return {
+                "followup": decision.model_dump(mode="json"),
+                "action_history": history,
+                "retrieval_round": state["retrieval_round"] + 1,
+                "control_calls": calls,
+                "stop_reason": "",
+                "active_elapsed_ms": int(state.get("active_elapsed_ms", 0))
+                + self._elapsed(started),
+            }
         try:
             async with optional_timeout(self._remaining_seconds(state)):
                 decision = await self.followup_planner.choose(
@@ -565,33 +690,36 @@ class DeepAgenticGraph:
                 allow_llm=False,
             )
         if (
-            decision.action in {FollowupAction.REFINE_QUERY, FollowupAction.RETRIEVE_MORE}
+            decision.action == FollowupAction.REFINE_QUERY
             and int(state.get("rewrite_calls", 0))
             >= self.planner_settings.deep_max_rewrite_calls
         ):
             decision = FollowupDecision(
                 action=(
                     FollowupAction.FOLLOW_ALIGNMENT
-                    if FollowupAction.FOLLOW_ALIGNMENT not in state.get("action_history", [])
+                    if not _history_has_action(
+                        state.get("action_history", []), FollowupAction.FOLLOW_ALIGNMENT
+                    )
                     else FollowupAction.STOP
                 ),
                 reason_code="MAX_REWRITES",
             )
         calls = int(state.get("control_calls", 0)) + int(decision.llm_used)
-        history = [*state.get("action_history", []), decision.action.value]
-        if history.count(decision.action.value) > 1 and decision.action != FollowupAction.STOP:
+        history = [*state.get("action_history", []), decision.signature]
+        if history.count(decision.signature) > 1 and decision.action != FollowupAction.STOP:
             decision = FollowupDecision(
                 action=FollowupAction.STOP, reason_code="LOOP_DETECTED"
             )
         next_round = state["retrieval_round"] + int(
             decision.action != FollowupAction.STOP
         )
-        self.events.emit(
+        await self.events.emit(
             state["run_id"],
             "loop.decided",
             {
                 "node": "plan_followup",
                 "action": decision.action.value,
+                "mode": decision.mode,
                 "retrieval_round": next_round,
                 "reason_codes": [decision.reason_code],
                 "elapsed_ms": self._elapsed(started),
@@ -613,7 +741,9 @@ class DeepAgenticGraph:
         decision = FollowupDecision.model_validate(state["followup"])
         if decision.action == FollowupAction.STOP:
             return "fuse"
-        if decision.action in {FollowupAction.REFINE_QUERY, FollowupAction.RETRIEVE_MORE}:
+        if decision.action == FollowupAction.RETRIEVE_MORE:
+            return "dispatch"
+        if decision.action == FollowupAction.REFINE_QUERY:
             return "refine"
         return "dispatch"
 
@@ -622,6 +752,12 @@ class DeepAgenticGraph:
         decision = FollowupDecision.model_validate(state["followup"])
         query = decision.query or state["retrieval_query"]
         generated = await self._rewrite_with_timeout(state, query)
+        target_intents = {
+            str(item)
+            for item in state.get("evidence_coverage", {}).get("missing_intents", [])
+        }
+        if target_intents:
+            generated = [item for item in generated if item.intent in target_intents]
         known = {
             str(item["query"]).casefold().strip() for item in state.get("variants", [])
         }
@@ -632,15 +768,18 @@ class DeepAgenticGraph:
         ][: self.planner_settings.max_variants_per_rewrite]
         if not variants:
             fallback_query = f"{query} evidence remediation"[:4000]
+            fallback_intent = next(iter(target_intents), "CAUSE")
             fallback = QueryVariant(
                 id=f"qv-agent-{state['retrieval_round']}",
                 query=fallback_query,
                 language="mixed",
                 kind="planner",
+                intent=fallback_intent,  # type: ignore[arg-type]
             )
             variants = [fallback.model_dump(mode="json")]
         return {
-            "variants": variants,
+            "variants": [*state.get("variants", []), *variants],
+            "active_variants": variants,
             "rewrite_calls": int(state.get("rewrite_calls", 0)) + 1,
             "active_elapsed_ms": int(state.get("active_elapsed_ms", 0))
             + self._elapsed(started),
@@ -651,44 +790,77 @@ class DeepAgenticGraph:
 
     def _dispatch_followup(self, state: DeepRAGState) -> list[Send]:
         decision = FollowupDecision.model_validate(state["followup"])
-        if decision.action in {FollowupAction.REFINE_QUERY, FollowupAction.RETRIEVE_MORE}:
-            return self._search_sends(state, state.get("variants", []))
-        action = (
-            RetrievalAction.FOLLOW_ALIGNED_SECTION
-            if decision.action == FollowupAction.FOLLOW_ALIGNMENT
-            else RetrievalAction.FOLLOW_ENTITY_RELATIONS
-        )
-        return [self._send(state, action, None)]
+        if decision.action == FollowupAction.RETRIEVE_MORE:
+            missing_retrievers = {
+                str(item)
+                for item in state.get("evidence_coverage", {}).get("missing_retrievers", [])
+            }
+            active = state.get("active_variants", state.get("variants", []))
+            return self._search_sends(
+                state,
+                active[:1],
+                retriever_types=missing_retrievers,
+            )
+        if decision.action == FollowupAction.REFINE_QUERY:
+            missing = {
+                str(item)
+                for item in state.get("evidence_coverage", {}).get("missing_intents", [])
+            }
+            active = state.get("active_variants", state.get("variants", []))
+            variants = [
+                item for item in active if not missing or str(item.get("intent")) in missing
+            ]
+            sends = self._search_sends(state, variants)
+            if (missing & {"CAUSE", "DIAGNOSE"}) and not state.get("hyde_used") and variants:
+                sends.append(self._send(state, RetrievalAction.SEARCH_LIGHTRAG_HYDE, variants[0]))
+            return sends
+        if decision.action == FollowupAction.FOLLOW_ALIGNMENT:
+            action = RetrievalAction.FOLLOW_ALIGNED_SECTION
+        else:
+            action = {
+                "local": RetrievalAction.SEARCH_LIGHTRAG_LOCAL,
+                "global": RetrievalAction.SEARCH_LIGHTRAG_GLOBAL,
+                "hybrid": RetrievalAction.SEARCH_LIGHTRAG_HYBRID,
+                "mix": RetrievalAction.SEARCH_LIGHTRAG_MIX,
+                "naive": RetrievalAction.SEARCH_LIGHTRAG_NAIVE,
+            }[decision.mode or "hybrid"]
+        variant = None
+        if action != RetrievalAction.FOLLOW_ALIGNED_SECTION:
+            variant = next(iter(state.get("variants", [])), None)
+        return [self._send(state, action, variant)]
 
     async def _fuse_and_rerank(
         self, state: DeepRAGState, runtime: Runtime[DeepGraphContext]
     ) -> dict[str, Any]:
         started = time.monotonic()
-        bundles = self._hydrate_batches(state, runtime.context["incident_candidates"])
+        bundles = await self._hydrate_batches(state, runtime.context["incident_candidates"])
         try:
             async with optional_timeout(self._remaining_seconds(state)):
                 bundle = await self.retrieval.finalize(
-                    state["retrieval_query"], bundles, degraded=bool(state.get("degraded"))
+                    state["retrieval_query"],
+                    bundles,
+                    degraded=bool(state.get("degraded")),
+                    limit=self.retrieval.settings.deep_evidence_limit,
+                    scope=self._scope(state),
                 )
         except TimeoutError:
-            candidates = self._hydrate(
-                state.get("candidate_refs", []), runtime.context["incident_candidates"]
-            )[: self.retrieval.settings.evidence_limit]
+            candidates = (
+                await self._hydrate(
+                    state.get("candidate_refs", []), runtime.context["incident_candidates"]
+                )
+            )[: self.retrieval.settings.deep_evidence_limit]
             bundle = RetrievalBundle(candidates=candidates, degraded=True)
-        products = set(state.get("products", []))
-        versions = set(state.get("product_versions", []))
-        if products or versions:
-            bundle.candidates = [
-                item
-                for item in bundle.candidates
-                if (not products or item.product in products)
-                and (not versions or item.product_version in versions)
-            ]
         return {
             "final_candidate_refs": [
                 CandidateReference.from_candidate(item).model_dump(mode="json")
                 for item in bundle.candidates
             ],
+            "final_retrieval_trace": [
+                event.model_dump(mode="json") for event in bundle.trace
+            ],
+            "evidence_coverage": bundle.evidence_coverage.model_dump(mode="json")
+            if bundle.evidence_coverage
+            else state.get("evidence_coverage", {}),
             "degraded": bundle.degraded,
             "active_elapsed_ms": int(state.get("active_elapsed_ms", 0))
             + self._elapsed(started),
@@ -698,7 +870,7 @@ class DeepAgenticGraph:
         self, state: DeepRAGState, runtime: Runtime[DeepGraphContext]
     ) -> dict[str, Any]:
         started = time.monotonic()
-        candidates = self._answer_candidates(state, runtime.context)
+        candidates = await self._answer_candidates(state, runtime.context)
         try:
             async with optional_timeout(self._remaining_seconds(state)):
                 answer = await self.composer.compose(
@@ -724,16 +896,22 @@ class DeepAgenticGraph:
             for claim in answer.claims
             if claim.major and (claim.status == "speculation" or not claim.citation_ids)
         ]
-        self.events.emit(
+        diversity = _citation_diversity(answer)
+        needs_diversity_repair = _needs_citation_diversity_repair(answer, diversity)
+        reason_codes = ["MAJOR_CLAIM_WITHOUT_EVIDENCE"] if unsupported else ["CITATIONS_VALID"]
+        if needs_diversity_repair:
+            reason_codes.append("INSUFFICIENT_CITATION_DIVERSITY")
+        await self.events.emit(
             state["run_id"],
             "answer.validated",
             {
                 "node": "validate_citations",
                 "candidate_count": len(answer.citations),
-                "status": "repair_required" if unsupported else "completed",
-                "reason_codes": (
-                    ["MAJOR_CLAIM_WITHOUT_EVIDENCE"] if unsupported else ["CITATIONS_VALID"]
+                "status": (
+                    "repair_required" if unsupported or needs_diversity_repair else "completed"
                 ),
+                "reason_codes": reason_codes,
+                "citation_diversity": diversity,
             },
         )
         return {}
@@ -743,7 +921,7 @@ class DeepAgenticGraph:
         needs_repair = any(
             claim.major and (claim.status == "speculation" or not claim.citation_ids)
             for claim in answer.claims
-        )
+        ) or _needs_citation_diversity_repair(answer, _citation_diversity(answer))
         remaining_ms = self._remaining_ms(state)
         has_budget = (
             int(state.get("repair_count", 0)) < self.settings.max_answer_repairs
@@ -759,10 +937,21 @@ class DeepAgenticGraph:
             for claim in answer.claims
             if claim.major and (claim.status == "speculation" or not claim.citation_ids)
         )
+        diversity = _citation_diversity(answer)
+        diversity_query = ""
+        if _needs_citation_diversity_repair(answer, diversity):
+            diversity_query = (
+                " Kubernetes official documentation independent sources for diagnosis, "
+                "inspection commands, rollout verification, and rollback"
+            )
         decision = FollowupDecision(
             action=FollowupAction.REFINE_QUERY,
-            query=f"{state['question']} {missing} official evidence"[:1000],
-            reason_code="CITATION_REPAIR_RETRIEVAL",
+            query=f"{state['question']} {missing}{diversity_query} official evidence"[:1000],
+            reason_code=(
+                "CITATION_DIVERSITY_REPAIR_RETRIEVAL"
+                if diversity_query
+                else "CITATION_REPAIR_RETRIEVAL"
+            ),
         )
         return {
             "followup": decision.model_dump(mode="json"),
@@ -770,16 +959,15 @@ class DeepAgenticGraph:
             "retrieval_round": state["retrieval_round"] + 1,
             "action_history": [
                 *state.get("action_history", []),
-                "CITATION_REPAIR",
+                "CITATION_DIVERSITY_REPAIR" if diversity_query else "CITATION_REPAIR",
             ],
         }
-
     async def _build_evidence_graph(
         self, state: DeepRAGState, runtime: Runtime[DeepGraphContext]
     ) -> dict[str, Any]:
         started = time.monotonic()
         answer = DiagnosticAnswer.model_validate(state["answer"])
-        candidates = self._answer_candidates(state, runtime.context)
+        candidates = await self._answer_candidates(state, runtime.context)
         trace = self._planner_trace(state)
         graph = self.graph_builder.build(
             state["run_id"],
@@ -787,7 +975,12 @@ class DeepAgenticGraph:
             answer,
             candidates,
             state.get("entities", []),
+            state.get("relationships", []),
             trace,
+            [
+                RetrievalEvent.model_validate(event)
+                for event in state.get("final_retrieval_trace", [])
+            ],
         )
         return {
             "evidence_graph": graph.model_dump(mode="json"),
@@ -798,19 +991,24 @@ class DeepAgenticGraph:
     async def _idempotent_persist(
         self, state: DeepRAGState, runtime: Runtime[DeepGraphContext]
     ) -> dict[str, Any]:
-        existing = self.events.result(state["run_id"])
+        existing = await self.events.result(state["run_id"])
         if existing is not None:
             return {"result": existing}
         answer = DiagnosticAnswer.model_validate(state["answer"])
         graph = EvidenceGraph.model_validate(state["evidence_graph"])
-        final_candidates = self._hydrate(
+        final_candidates = await self._hydrate(
             state.get("final_candidate_refs", []), runtime.context["incident_candidates"]
         )
-        trace_events = [
-            RetrievalEvent.model_validate(event)
-            for batch in state.get("retrieval_batches", [])
-            for event in batch["trace"]
-        ]
+        final_trace = state.get("final_retrieval_trace", [])
+        trace_events = (
+            [RetrievalEvent.model_validate(event) for event in final_trace]
+            if final_trace
+            else [
+                RetrievalEvent.model_validate(event)
+                for batch in state.get("retrieval_batches", [])
+                for event in batch["trace"]
+            ]
+        )
         bundle = RetrievalBundle(
             candidates=final_candidates,
             trace=trace_events,
@@ -820,7 +1018,7 @@ class DeepAgenticGraph:
         )
         planner_trace = self._planner_trace(state)
         elapsed = int(state.get("active_elapsed_ms", 0))
-        self.persist_result(state["run_id"], bundle, answer, graph, elapsed)
+        await self.persist_result(state["run_id"], bundle, answer, graph, elapsed)
         result = {
             "run_id": state["run_id"],
             "route": state["route"],
@@ -828,6 +1026,7 @@ class DeepAgenticGraph:
             "answer": answer.model_dump(mode="json"),
             "evidence_graph": graph.model_dump(mode="json"),
             "retrieved_section_ids": [item.section_id for item in final_candidates],
+            "evidence_coverage": state.get("evidence_coverage", {}),
             "retrieval_trace": [item.model_dump(mode="json") for item in trace_events],
             "planner_trace": planner_trace.model_dump(mode="json"),
             "model_trace": [
@@ -835,21 +1034,29 @@ class DeepAgenticGraph:
             ],
             "elapsed_ms": elapsed,
         }
-        self.events.complete_with_event(state["run_id"], result, elapsed)
+        if self.persist_snapshot is not None:
+            await self.persist_snapshot(state["run_id"], result)
+        await self.events.complete_with_event(state["run_id"], result, elapsed)
         return {"result": result}
 
     def _search_sends(
-        self, state: DeepRAGState, variants: list[dict[str, Any]]
+        self,
+        state: DeepRAGState,
+        variants: list[dict[str, Any]],
+        *,
+        include_hyde: bool = False,
+        retriever_types: set[str] | None = None,
     ) -> list[Send]:
-        primary = (
-            RetrievalAction.SEARCH_LIGHTRAG_MIX
-            if self.kg_ready
-            else RetrievalAction.SEARCH_LIGHTRAG_NAIVE
-        )
+        primary = RetrievalAction.SEARCH_LIGHTRAG_MIX
+        retriever_types = retriever_types or {"bm25", "lightrag"}
         sends: list[Send] = []
         for variant in variants:
-            sends.append(self._send(state, RetrievalAction.SEARCH_BM25, variant))
-            sends.append(self._send(state, primary, variant))
+            if "bm25" in retriever_types:
+                sends.append(self._send(state, RetrievalAction.SEARCH_BM25, variant))
+            if "lightrag" in retriever_types:
+                sends.append(self._send(state, primary, variant))
+        if include_hyde and variants and not state.get("hyde_used"):
+            sends.append(self._send(state, RetrievalAction.SEARCH_LIGHTRAG_HYDE, variants[0]))
         return sends[: self.settings.max_parallel_branches]
 
     def _send(
@@ -865,8 +1072,17 @@ class DeepAgenticGraph:
             "variant": variant,
             "candidate_refs": state.get("candidate_refs", []),
             "remaining_ms": self._remaining_ms(state),
+            "products": list(state.get("products", [])),
+            "product_versions": list(state.get("product_versions", [])),
         }
         return Send("retrieve_branch", branch)
+
+    @staticmethod
+    def _scope(state: DeepRAGState | _BranchState) -> RetrievalScope:
+        return RetrievalScope(
+            products=list(state.get("products", [])),
+            product_versions=list(state.get("product_versions", [])),
+        )
 
     async def _rewrite_with_timeout(
         self, state: DeepRAGState, query: str
@@ -874,14 +1090,24 @@ class DeepAgenticGraph:
         try:
             async with optional_timeout(self._remaining_seconds(state)):
                 return await self.rewriter.rewrite(
-                    query, self.planner_settings.max_variants_per_rewrite
+                    query,
+                    (
+                        self.planner_settings.deep_mqe_variants
+                        if int(state.get("retrieval_round", 1)) == 1
+                        else self.planner_settings.max_variants_per_rewrite
+                    ),
                 )
         except Exception:
             return self.rewriter.fallback(
-                query, self.planner_settings.max_variants_per_rewrite
+                query,
+                (
+                    self.planner_settings.deep_mqe_variants
+                    if int(state.get("retrieval_round", 1)) == 1
+                    else self.planner_settings.max_variants_per_rewrite
+                ),
             )
 
-    def _hydrate(
+    async def _hydrate(
         self,
         references: list[dict[str, Any]],
         incident_payloads: list[dict[str, Any]],
@@ -896,7 +1122,7 @@ class DeepAgenticGraph:
             if incident is not None:
                 result.append(incident.model_copy(update=reference.model_dump()))
                 continue
-            section = self.registry.get_section(reference.section_id)
+            section = await self.registry.get_section(reference.section_id)
             if section is None:
                 continue
             metadata = {**section.metadata, **reference.metadata, "license_id": section.license_id}
@@ -921,25 +1147,27 @@ class DeepAgenticGraph:
             )
         return result
 
-    def _hydrate_batches(
+    async def _hydrate_batches(
         self, state: DeepRAGState, incident_payloads: list[dict[str, Any]]
     ) -> list[RetrievalBundle]:
-        return [
-            RetrievalBundle(
-                candidates=self._hydrate(batch["candidates"], incident_payloads),
-                trace=[RetrievalEvent.model_validate(item) for item in batch["trace"]],
-                entities=batch["entities"],
-                relationships=batch["relationships"],
-                degraded=batch["degraded"],
+        bundles: list[RetrievalBundle] = []
+        for batch in state.get("retrieval_batches", []):
+            bundles.append(
+                RetrievalBundle(
+                    candidates=await self._hydrate(batch["candidates"], incident_payloads),
+                    trace=[RetrievalEvent.model_validate(item) for item in batch["trace"]],
+                    entities=batch["entities"],
+                    relationships=batch["relationships"],
+                    degraded=batch["degraded"],
+                )
             )
-            for batch in state.get("retrieval_batches", [])
-        ]
+        return bundles
 
-    def _answer_candidates(
+    async def _answer_candidates(
         self, state: DeepRAGState, context: DeepGraphContext
     ) -> list[Candidate]:
         incidents = [Candidate.model_validate(item) for item in context["incident_candidates"]]
-        external = self._hydrate(
+        external = await self._hydrate(
             state.get("final_candidate_refs", []), context["incident_candidates"]
         )
         return [*incidents, *external]
@@ -979,10 +1207,29 @@ class DeepAgenticGraph:
         return max(0, int((time.monotonic() - started) * 1000))
 
 
+def _history_has_action(history: list[str], action: FollowupAction) -> bool:
+    prefix = f"{action.value}:"
+    return any(item == action.value or item.startswith(prefix) for item in history)
+
+
 def _compact_entity(item: dict[str, Any]) -> dict[str, Any]:
     return {
         key: item[key]
-        for key in ("entity_id", "entity_name", "entity_type", "source", "confidence")
+        # Keep the native graph provenance through checkpoint compaction.  The
+        # evidence graph uses these values to connect a returned entity back
+        # to the LightRAG chunk and, through file_path, to its PostgreSQL
+        # section.
+        for key in (
+            "entity_id",
+            "entity_name",
+            "entity_type",
+            "description",
+            "source_id",
+            "file_path",
+            "chunk_id",
+            "source",
+            "confidence",
+        )
         if key in item and isinstance(item[key], str | int | float | bool | type(None))
     }
 
@@ -997,6 +1244,12 @@ def _compact_relationship(item: dict[str, Any]) -> dict[str, Any]:
             "source_entity_id",
             "target_entity_id",
             "relation_type",
+            "description",
+            "keywords",
+            "weight",
+            "source_id",
+            "file_path",
+            "chunk_id",
             "confidence",
         )
         if key in item and isinstance(item[key], str | int | float | bool | type(None))
@@ -1037,3 +1290,28 @@ def _batch_reason(batch: RetrievalBatch) -> str:
             if normalized:
                 return normalized[:64]
     return "AGENTIC_RETRIEVAL"
+
+
+def _citation_diversity(answer: DiagnosticAnswer) -> dict[str, int]:
+    claims = {claim.id: claim for claim in answer.claims}
+    diagnostic_citations = [
+        citation
+        for citation in answer.citations
+        if citation.evidence_kind in {"official_doc", "curated_doc"}
+        and claims.get(citation.claim_id) is not None
+        and claims[citation.claim_id].category in {"root_cause", "action", "risk"}
+    ]
+    return {
+        "document_sections": len({citation.section_id for citation in diagnostic_citations}),
+        "source_urls": len(
+            {citation.source_url.split("#", 1)[0] for citation in diagnostic_citations}
+        ),
+    }
+
+
+def _needs_citation_diversity_repair(answer: DiagnosticAnswer, diversity: dict[str, int]) -> bool:
+    categories = {claim.category for claim in answer.claims if claim.major}
+    is_full_diagnosis = {"root_cause", "action", "risk"}.issubset(categories)
+    return is_full_diagnosis and (
+        diversity["document_sections"] < 3 or diversity["source_urls"] < 2
+    )

@@ -12,10 +12,14 @@
         "sha256": "e7ce6966bd92ec3f2ae45fe5159e4a46ddb6ed0602862374b4a4498ece86d948"
       },
       {
-        "path": "patches/lightrag/0002-ollama-qwen-thinking.patch",
-        "sha256": "838b73c0e8b148862e42e436e670241f84c59c9e843178dd0aa89c4ac2685ce4"
+        "path": "patches/lightrag/0003-native-kg-strategy-hooks.patch",
+        "sha256": "53a3b40c56569dd642dd463eafaa5c50643775b5089d1582c59bd6877a67256d"
       }
     ],
+    "runtime_pruner": {
+      "path": "scripts/prepare_lightrag_runtime.py",
+      "sha256": "a7a925c04dc8e5c5716ad9999eb370f3f9bb3c93035cdab13b983be239086d31"
+    },
     "extension": {
       "package": "cloud-native-lightrag-extension",
       "version": "0.2.0",

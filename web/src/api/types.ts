@@ -1,5 +1,5 @@
 export type ClaimStatus = "supported" | "inference" | "speculation";
-export type ModelRole = "answer" | "rewrite" | "planner" | "grader" | "summary";
+export type ModelRole = "answer" | "rewrite" | "hyde" | "planner" | "grader" | "summary";
 
 export interface ModelOverride {
   provider: string;
@@ -16,11 +16,17 @@ export interface Citation {
   evidence_kind: "official_doc" | "curated_doc" | "incident_input";
   title: string;
   source_url: string;
+  source_anchor?: string | null;
   language: string;
   product_version: string;
   commit_sha: string;
   license_id?: string | null;
   quote: string;
+  quote_start?: number | null;
+  quote_end?: number | null;
+  hash_verified?: boolean;
+  quote_located?: boolean;
+  support_status?: "supported" | "unsupported" | "unknown";
   verified: boolean;
 }
 
@@ -32,6 +38,7 @@ export interface Claim {
   major: boolean;
   confidence: number;
   citation_ids: string[];
+  support_reason?: string | null;
 }
 
 export interface EvidenceNode {
@@ -58,6 +65,17 @@ export interface RetrievalEvent {
   status: "ok" | "error" | "skipped";
   reason_code?: string;
   error_code?: string;
+  explanation?: string;
+}
+
+export interface DiagnosisHistoryItem {
+  id: string;
+  query: string;
+  route: "fast" | "deep" | string;
+  status: string;
+  started_at: string;
+  finished_at?: string | null;
+  elapsed_ms?: number | null;
 }
 
 export interface ModelCallTrace {
@@ -94,7 +112,6 @@ export interface ProviderCatalog {
     priority: number;
     configured: boolean;
   }>>>;
-  legacy_mode: boolean;
 }
 
 export interface ProviderProbeResult {
@@ -109,7 +126,17 @@ export interface ProviderProbeResult {
 export interface DiagnosisResult {
   run_id: string;
   route: { depth: "fast" | "deep"; reason_codes: string[] };
-  variants: Array<{ id: string; query: string; language: string; kind: string }>;
+  variants: Array<{
+    id: string;
+    query: string;
+    lexical_query?: string;
+    semantic_query?: string;
+    language: string;
+    kind: string;
+    intent?: string;
+    high_level_keywords?: string[];
+    low_level_keywords?: string[];
+  }>;
   answer: {
     summary: string;
     claims: Claim[];
@@ -119,6 +146,15 @@ export interface DiagnosisResult {
   };
   evidence_graph: { nodes: EvidenceNode[]; edges: EvidenceEdge[] };
   retrieved_section_ids: string[];
+  evidence_coverage: {
+    required_intents: string[];
+    covered_intents: string[];
+    missing_intents: string[];
+    required_retrievers: string[];
+    covered_retrievers: string[];
+    missing_retrievers: string[];
+    complete: boolean;
+  };
   retrieval_trace: RetrievalEvent[];
   planner_trace?: {
     steps: Array<{ action: string; reason_code: string }>;
@@ -134,6 +170,7 @@ export interface DiagnosisResult {
 
 export interface DiagnosisInput {
   question: string;
+  raw_input?: string;
   artifacts: { logs: string[]; yaml: string[]; events: string[] };
   force_depth?: "fast" | "deep";
   products?: Array<"kubernetes">;

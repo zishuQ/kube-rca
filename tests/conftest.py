@@ -1,15 +1,7 @@
 from __future__ import annotations
 
-from pathlib import Path
+"""Shared test configuration.
 
-import pytest
-
-from cloud_diag.db.connection import Database
-
-
-@pytest.fixture
-def database(tmp_path: Path) -> Database:
-    value = Database(tmp_path / "test.sqlite3")
-    value.migrate()
-    return value
-
+Database integration tests run against the Compose PostgreSQL service and are
+kept out of the default unit collection when that service is unavailable.
+"""

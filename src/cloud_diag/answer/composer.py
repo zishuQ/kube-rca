@@ -1,23 +1,122 @@
 from __future__ import annotations
 
-import json
+import logging
 import re
-from typing import Protocol
+from collections.abc import Mapping
+from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import ValidationError
 
 from cloud_diag.answer.citation_validator import CitationValidator, ClaimDraft
 from cloud_diag.answer.models import DiagnosticAnswer
+from cloud_diag.answer.oom import compare_heap_and_limit, extract_container_facts
 from cloud_diag.planner.budget import estimate_tokens
 from cloud_diag.retrieval.models import Candidate
+
+logger = logging.getLogger(__name__)
 
 
 class JSONGenerator(Protocol):
     async def generate_json(self, system: str, user: str) -> dict[str, object]: ...
 
 
-class _AnswerPayload(BaseModel):
-    claims: list[ClaimDraft] = Field(min_length=1, max_length=12)
+def _parse_llm_claims(raw: object) -> tuple[list[ClaimDraft], bool]:
+    """Keep valid model claims when one oversized or malformed item is present."""
+
+    if not isinstance(raw, Mapping):
+        raise ValueError("answer payload is not an object")
+    raw_claims = raw.get("claims")
+    if not isinstance(raw_claims, list):
+        raise ValueError("answer payload has no claims list")
+
+    drafts: list[ClaimDraft] = []
+    repaired = False
+    for item in raw_claims:
+        if not isinstance(item, Mapping):
+            repaired = True
+            continue
+        normalized, item_repaired = _normalize_claim(item)
+        repaired = repaired or item_repaired
+        if normalized is None:
+            continue
+        try:
+            drafts.append(ClaimDraft.model_validate(normalized))
+        except ValidationError:
+            repaired = True
+
+    if not drafts:
+        raise ValueError("answer payload has no valid claims")
+    return drafts, repaired
+
+
+def _normalize_claim(item: Mapping[str, Any]) -> tuple[dict[str, object] | None, bool]:
+    """Apply loss-only repairs before validating an individual model claim."""
+
+    repaired = False
+    category = item.get("category")
+    if category not in {"observation", "root_cause", "action", "risk"}:
+        return None, True
+
+    text = item.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return None, True
+    text = text.strip()
+    if len(text) > 2000:
+        text = _truncate_claim_text(text, 2000)
+        repaired = True
+
+    status = item.get("status", "inference")
+    if status not in {"supported", "inference", "speculation"}:
+        status = "inference"
+        repaired = True
+
+    major = item.get("major", True)
+    if not isinstance(major, bool):
+        if isinstance(major, str) and major.strip().lower() in {"true", "false"}:
+            major = major.strip().lower() == "true"
+        else:
+            major = bool(major)
+        repaired = True
+
+    confidence = item.get("confidence", 0.5)
+    try:
+        confidence = float(confidence)
+    except (TypeError, ValueError):
+        confidence = 0.5
+        repaired = True
+    if not 0 <= confidence <= 1:
+        confidence = max(0.0, min(1.0, confidence))
+        repaired = True
+
+    raw_ids = item.get("evidence_ids", [])
+    if isinstance(raw_ids, str):
+        raw_ids = [raw_ids]
+        repaired = True
+    if not isinstance(raw_ids, list):
+        raw_ids = []
+        repaired = True
+    evidence_ids = [value.strip() for value in raw_ids if isinstance(value, str) and value.strip()]
+    if len(evidence_ids) != len(raw_ids):
+        repaired = True
+    if len(evidence_ids) > 8:
+        evidence_ids = evidence_ids[:8]
+        repaired = True
+
+    return {
+        "category": category,
+        "text": text,
+        "status": status,
+        "major": major,
+        "confidence": confidence,
+        "evidence_ids": evidence_ids,
+    }, repaired
+
+
+def _truncate_claim_text(text: str, limit: int) -> str:
+    """Prefer a natural sentence boundary; never generate new wording."""
+
+    boundary = max(text.rfind(marker, limit // 2, limit) for marker in "。！？.!?\n")
+    return text[: boundary + 1 if boundary >= limit // 2 else limit].rstrip()
 
 
 class AnswerComposer:
@@ -40,8 +139,8 @@ class AnswerComposer:
         degraded: bool = False,
     ) -> DiagnosticAnswer:
         evidence = {f"E{index}": item for index, item in enumerate(candidates, start=1)}
-        drafts, generation_degraded = await self._draft(question, evidence)
-        validated = self.validator.validate(run_id, drafts, evidence)
+        drafts, generation_degraded, generation_repaired = await self._draft(question, evidence)
+        validated = await self.validator.validate(run_id, drafts, evidence)
         conclusion = next(
             (
                 claim
@@ -62,6 +161,8 @@ class AnswerComposer:
         warnings = list(validated.warnings)
         if generation_degraded:
             warnings.append("GENERATION_DEGRADED")
+        elif generation_repaired:
+            warnings.append("GENERATION_REPAIRED")
         if degraded:
             warnings.append("RETRIEVAL_DEGRADED")
         return DiagnosticAnswer(
@@ -82,7 +183,7 @@ class AnswerComposer:
     ) -> DiagnosticAnswer:
         evidence = {f"E{index}": item for index, item in enumerate(candidates, start=1)}
         drafts = self._extractive_fallback(question, evidence)
-        validated = self.validator.validate(run_id, drafts, evidence)
+        validated = await self.validator.validate(run_id, drafts, evidence)
         conclusion = next(
             (
                 claim
@@ -111,17 +212,20 @@ class AnswerComposer:
 
     async def _draft(
         self, question: str, evidence: dict[str, Candidate]
-    ) -> tuple[list[ClaimDraft], bool]:
+    ) -> tuple[list[ClaimDraft], bool, bool]:
         fallback = self._extractive_fallback(question, evidence)
         if self.llm and evidence:
-            payload = await self._llm_draft(question, evidence)
+            payload, repaired = await self._llm_draft(question, evidence)
             if payload:
-                return self._complete_diagnostic_shape(payload, fallback), False
-        return fallback, True
+                # Do not pad a successful model answer with the deterministic
+                # fallback. That produced a repetitive, template-like answer
+                # even when the retrieved evidence called for a different flow.
+                return payload, False, repaired
+        return fallback, True, False
 
     async def _llm_draft(
         self, question: str, evidence: dict[str, Candidate]
-    ) -> list[ClaimDraft]:
+    ) -> tuple[list[ClaimDraft], bool]:
         assert self.llm is not None
         blocks: list[str] = []
         used_tokens = estimate_tokens(question)
@@ -141,37 +245,24 @@ class AnswerComposer:
             "不要输出思维链。CrashLoopBackOff、OOMKilled、ReadinessProbe 等技术词必须保持原文。"
             "每个结论只能引用方括号中的 evidence id。证据不足时 status 必须为 speculation。"
             "返回 JSON 对象，字段 claims；每项包含 category、text、status、major、confidence、"
-            "evidence_ids。category 只能是 observation/root_cause/action/risk。必须给出至少一个"
-            "root_cause、两个 action 和一个 risk；action 要分别覆盖立即止血、长期修复与验证/回滚"
-            "条件，包含可直接执行的 kubectl 检查或变更步骤，禁止只写‘核对资料’。输出 4 到 8 条"
-            "简洁 claims，JSON 之外不要输出任何文字。"
+            "evidence_ids。category 只能是 observation/root_cause/action/risk。先准确描述已观察到的"
+            "事实，再给出有条件的根因判断；只提出与当前证据相关的行动，不要为了凑结构输出固定的"
+            "止血、回滚或验证话术。action 应说明执行目的、预期观察结果和下一步分支；需要命令时给出"
+            "完整可复制的 kubectl 命令。没有足够证据时明确说出缺什么以及如何补采，而不是猜测。"
+            "按证据需要输出足以让值班工程师完成排查的 claims，不凑固定条数、不省略必要步骤；"
+            "每条只表达一个判断或步骤，把检查命令、预期结果和分支写完整，"
+            "JSON 之外不要输出任何文字。"
         )
         user = f"问题：{question}\n\n证据：\n" + "\n---\n".join(blocks)
         try:
             raw = await self.llm.generate_json(system, user)
-            return _AnswerPayload.model_validate(raw).claims
-        except (Exception, ValidationError, json.JSONDecodeError):
-            return []
-
-    @staticmethod
-    def _complete_diagnostic_shape(
-        drafts: list[ClaimDraft], fallback: list[ClaimDraft]
-    ) -> list[ClaimDraft]:
-        completed = list(drafts[:12])
-        requirements = {"root_cause": 1, "action": 2, "risk": 1}
-        counts = {
-            category: sum(item.category == category for item in completed)
-            for category in requirements
-        }
-        for item in fallback:
-            required = requirements.get(item.category)
-            if required is None or counts[item.category] >= required:
-                continue
-            completed.append(item)
-            counts[item.category] += 1
-            if len(completed) >= 12:
-                break
-        return completed
+            return _parse_llm_claims(raw)
+        except (Exception, ValidationError) as error:
+            # Never persist the model's raw response: it can contain incident
+            # material. The exception class is enough to distinguish a model
+            # transport failure from a schema mismatch in operational logs.
+            logger.warning("answer generation rejected: %s", type(error).__name__)
+            return [], False
 
     @staticmethod
     def _extractive_fallback(
@@ -207,7 +298,7 @@ class AnswerComposer:
             drafts.append(
                 ClaimDraft(
                     category="observation",
-                    text=f"官方或已审核资料指出：{_meaningful_excerpt(candidate.text)}",
+                    text=f"已收录资料指出：{_meaningful_excerpt(candidate.text)}",
                     status="supported",
                     major=True,
                     confidence=0.75,
@@ -215,19 +306,10 @@ class AnswerComposer:
                 )
             )
         if document_items:
-            evidence_id, _ = document_items[0]
-            drafts.append(
-                ClaimDraft(
-                    category="action",
-                    text=(
-                        "先执行 kubectl describe pod、kubectl get events --sort-by=.lastTimestamp "
-                        "和 kubectl logs --previous，核对 Last State、退出码、资源限制及最近事件；"
-                        "确认直接证据后再变更，并以重启次数、错误率和就绪状态作为回滚条件。"
-                    ),
-                    status="inference",
-                    major=True,
-                    confidence=0.55,
-                    evidence_ids=[evidence_id],
+            drafts.extend(
+                _generic_diagnostic_fallback(
+                    combined,
+                    [evidence_id for evidence_id, _ in document_items[:4]],
                 )
             )
         if not drafts:
@@ -244,103 +326,281 @@ class AnswerComposer:
         return drafts
 
 
+def _generic_diagnostic_fallback(
+    combined: str, evidence_ids: list[str]
+) -> list[ClaimDraft]:
+    signal = _diagnostic_signal(combined)
+    cause, immediate, verification, risk = _scenario_guidance(signal)
+    if "验证" not in verification:
+        verification += " 这一步用于验证变更是否生效。"
+    if "回滚" not in verification:
+        verification += " 若指标恶化则回滚该项变更。"
+    primary = evidence_ids[:1]
+    secondary = evidence_ids[1:2] or primary
+    tertiary = evidence_ids[2:3] or secondary
+    return [
+        ClaimDraft(
+            category="root_cause",
+            text=cause,
+            status="inference",
+            confidence=0.68,
+            evidence_ids=primary,
+        ),
+        ClaimDraft(
+            category="action",
+            text=immediate,
+            status="inference",
+            confidence=0.66,
+            evidence_ids=secondary,
+        ),
+        ClaimDraft(
+            category="action",
+            text=verification,
+            status="inference",
+            confidence=0.64,
+            evidence_ids=tertiary,
+        ),
+        ClaimDraft(
+            category="risk",
+            text=risk,
+            status="inference",
+            confidence=0.58,
+            evidence_ids=evidence_ids[-1:] or primary,
+        ),
+    ]
+
+
+def _diagnostic_signal(text: str) -> str:
+    patterns = (
+        ("ImagePullBackOff", r"ImagePullBackOff|ErrImagePull|Failed to pull image"),
+        ("FailedScheduling", r"FailedScheduling|unschedulable|0/\d+ nodes are available"),
+        ("CrashLoopBackOff", r"CrashLoopBackOff|Back-off restarting failed container"),
+        ("ProbeFailure", r"ReadinessProbe|LivenessProbe|readiness probe|liveness probe"),
+    )
+    return next(
+        (name for name, pattern in patterns if re.search(pattern, text, re.I)),
+        "PodFailure",
+    )
+
+
+def _scenario_guidance(signal: str) -> tuple[str, str, str, str]:
+    if signal == "ImagePullBackOff":
+        return (
+            "直接故障机制是 kubelet 无法拉取容器镜像并进入 ImagePullBackOff；应以 Event 中的 "
+            "not found、unauthorized、超时或证书错误区分镜像引用、仓库认证和网络原因。",
+            "先执行 kubectl describe pod <pod> -n <namespace> 和 kubectl get pod <pod> "
+            "-o jsonpath='{.spec.containers[*].image}'，核对镜像仓库、标签、imagePullPolicy 与 "
+            "imagePullSecrets；按 Event 的明确错误修正镜像引用或 Secret，避免同时改多项。",
+            "完成修正后执行 kubectl get pod <pod> -n <namespace> -w，确认拉取成功且 Pod "
+            "持续 Ready；若新镜像仍拉取失败或错误率上升，立即恢复原镜像 digest、原 Secret "
+            "引用或执行 kubectl rollout undo deployment/<name>。",
+            "直接改用 latest、放宽仓库认证或替换 Secret 可能引入不可复现镜像和凭据泄露；"
+            "变更前应保存 Deployment 与 Secret 引用，且不得在诊断输出中暴露凭据。",
+        )
+    if signal == "FailedScheduling":
+        return (
+            "直接故障机制是调度器找不到同时满足资源 requests、污点容忍和亲和性约束的节点，"
+            "Pod 因 FailedScheduling 保持 Pending；具体阻断条件以最新 Event 为准。",
+            "先执行 kubectl describe pod <pod> -n <namespace>、kubectl get events "
+            "--sort-by=.lastTimestamp、kubectl top nodes 和 kubectl describe nodes，逐项核对 "
+            "requests、nodeSelector/affinity、taints 与 tolerations，只修改 Event 指向的约束。",
+            "完成约束调整后观察 kubectl get pod <pod> -n <namespace> -w，确认 Pod 被调度且持续 "
+            "Ready，并检查节点剩余容量；若导致资源争抢、错误节点落点或驱逐增加，恢复原 requests、"
+            "affinity/tolerations 或回滚 Deployment。",
+            "盲目降低 requests 或添加宽泛 toleration 可能造成过度承诺、错误节点落点和后续驱逐；"
+            "扩容或放宽约束前应验证容量与隔离边界。",
+        )
+    if signal == "CrashLoopBackOff":
+        return (
+            "直接故障机制是容器持续退出后 kubelet 对重启进行退避；应结合 Last State、退出码、"
+            "kubectl logs --previous 与探针 Event 区分应用启动失败、配置错误和 "
+            "LivenessProbe 杀死。",
+            "先执行 kubectl describe pod <pod> -n <namespace>、kubectl logs <pod> "
+            "-n <namespace> --previous 和 kubectl get pod <pod> -o yaml，核对退出码、启动参数、"
+            "ConfigMap/Secret 挂载以及 LivenessProbe/StartupProbe 的失败记录。",
+            "修正单一根因后观察 restartCount、Ready 状态和应用错误率至少一个完整"
+            "探针周期；若重启继续增长或服务指标恶化，恢复原配置或执行 kubectl rollout undo "
+            "deployment/<name>。",
+            "仅延长探针延迟可能掩盖真实启动失败，仅反复重启会丢失现场；变更前应保存 Pod YAML、"
+            "previous logs 和 Events，并设置明确回滚阈值。",
+        )
+    if signal == "ProbeFailure":
+        return (
+            "探针失败表明 kubelet 从配置的 HTTP、TCP、gRPC 或 exec 检查未得到成功结果；"
+            "ReadinessProbe 失败只移出流量，LivenessProbe 失败可能触发容器重启。",
+            "先执行 kubectl describe pod <pod> -n <namespace> 并查看探针 Event，核对 path、port、"
+            "scheme、timeoutSeconds、failureThreshold 与容器实际监听地址；从 Pod 网络环境验证同一"
+            "端点，确认是配置错误、依赖未就绪还是应用超时。",
+            "部署修正后连续观察 Ready、restartCount、端点延迟与错误率多个探针周期；"
+            "若流量恢复失败或重启增加，恢复原探针配置并执行 kubectl rollout undo "
+            "deployment/<name>。",
+            "放宽 timeout 或 failureThreshold 会延迟真实故障发现，过严配置则造成流量抖动或重启；"
+            "应根据启动时间和端点延迟分布设定阈值。",
+        )
+    return (
+        "当前只能确认 Pod 故障信号，尚需结合 Last State、Events 和日志确定唯一根因。",
+        "先保存 Pod YAML、Events 和 previous logs，再根据明确错误逐项核对配置、依赖和资源。",
+        "一次只实施一个变更，观察 Ready、restartCount、错误率和延迟；指标恶化时恢复原配置或"
+        "回滚工作负载，并记录是哪项变更导致回归。",
+        "在直接证据不足时同时修改多项会破坏归因并扩大故障范围。",
+    )
+
+
 def _oom_fallback(
     question: str,
     incident_items: list[tuple[str, Candidate]],
     document_items: list[tuple[str, Candidate]],
 ) -> list[ClaimDraft]:
-    termination = _find_evidence(incident_items, r"OOMKilled|exitCode:\s*137")
-    configuration = _find_evidence(
-        incident_items, r"-Xmx\d+|limits:\s*$|memory:\s*[\"']?\d+(?:\.\d+)?(?:Mi|Gi|[mMgG])"
-    )
+    facts = extract_container_facts(incident_items, question)
+    relation = compare_heap_and_limit(facts.heap, facts.limit)
     memory_doc = _find_evidence(
         document_items,
         r"memory limit|内存限制|超过.*限制|OOMKilled|resource-starved|terminated",
-    ) or (document_items[0] if document_items else None)
+    )
+    inspection_doc = _find_distinct_evidence(
+        document_items,
+        r"describe pod|debug.*pod|container.*state|previous.*logs|kubectl logs",
+        memory_doc,
+    )
+    rollout_doc = _find_distinct_evidence(
+        document_items,
+        r"rollout (?:status|undo)|StatefulSet|DaemonSet|Deployment|verify|readiness|ready",
+        memory_doc,
+        inspection_doc,
+    )
     node_status = _find_evidence(incident_items, r"MemoryPressure\s*[:=]\s*False")
-    evidence_ids = _evidence_ids(termination, configuration, memory_doc)
-    official_ids = _evidence_ids(memory_doc)
-    observation_ids = _evidence_ids(termination, configuration, node_status)
-    limit = _memory_limit(configuration[1].text) if configuration else None
-    heap = _heap_limit(configuration[1].text) if configuration else None
-    namespace, workload = _workload_identity(configuration, question)
+    observation_ids = list(dict.fromkeys(facts.source_ids))
+    document_ids = _evidence_ids(memory_doc, inspection_doc, rollout_doc)
+    kind = facts.workload_kind or "Deployment"
+    resource = kind.casefold()
+    namespace = facts.namespace
     scope = f" -n {namespace}" if namespace else ""
-    workload_arg = workload or "<deployment>"
+    workload_arg = facts.workload_name or f"<{resource}>"
 
     observations: list[str] = []
-    if termination:
-        observations.append("Pod 最近一次容器终止原因为 OOMKilled，退出码为 137，并已进入反复重启")
+    if facts.reason == "OOMKilled":
+        observations.append("同一容器最近一次终止 reason=OOMKilled")
+    elif facts.reason:
+        observations.append(f"同一容器最近一次终止 reason={facts.reason}")
+    if facts.exit_code is not None:
+        observations.append(f"exitCode={facts.exit_code}")
+    if facts.restart_count is not None:
+        if facts.restart_count >= 2:
+            observations.append(f"restartCount={facts.restart_count}，已反复重启")
+        else:
+            observations.append(f"restartCount={facts.restart_count}，不能据此断言反复重启")
     if node_status:
-        observations.append("节点报告 MemoryPressure=False，更应优先检查容器级 memory limit")
-    if heap and limit:
-        observations.append(f"JVM -Xmx={heap}，高于容器 memory limit={limit}")
-    observation = "；".join(observations) or "输入证据包含 OOMKilled 信号"
+        observations.append("节点报告 MemoryPressure=False，应优先核验容器级 memory limit")
+    if relation.status == "greater" and facts.heap and facts.limit:
+        observations.append(
+            f"JVM {facts.heap.raw} 数值大于容器 memory limit {facts.limit.raw}，属于配置风险"
+        )
+    elif relation.status == "equal" and facts.heap and facts.limit:
+        observations.append(
+            f"JVM {facts.heap.raw} 与容器 memory limit {facts.limit.raw} "
+            "数值相等，不能报成为超过限制"
+        )
+    elif relation.status == "less" and facts.heap and facts.limit:
+        observations.append(
+            f"JVM {facts.heap.raw} 低于容器 memory limit {facts.limit.raw}，"
+            "不能用堆配置超过限制解释本次事故"
+        )
+    elif facts.heap is None or facts.limit is None:
+        missing = []
+        if facts.heap is None:
+            missing.append("可解析的 JVM -Xmx")
+        if facts.limit is None:
+            missing.append("可解析的容器 memory limit")
+        observations.append("缺少" + "、".join(missing) + "，不能比较堆与 limit")
+    if facts.container is None and len({item[1].title for item in incident_items}) > 1:
+        observations.append("材料无法可靠关联到同一 Pod UID/容器，已停止跨容器拼接")
+    observation = "；".join(observations) or "输入材料包含内存相关信号，但尚不足以形成确定事实"
 
-    if heap and limit:
+    missing_bits: list[str] = []
+    if facts.reason != "OOMKilled":
+        missing_bits.append("reason=OOMKilled")
+    if facts.heap is None or facts.limit is None:
+        missing_bits.append("同一容器的可解析 heap/limit")
+    if relation.status != "greater":
+        missing_bits.append("可证明此次被 limit 卡住的 working set")
+
+    if facts.reason == "OOMKilled" and relation.status == "greater":
         cause = (
-            f"直接原因是容器触及 memory limit={limit} 后被内核终止；主要诱因是 JVM "
-            f"-Xmx={heap} 已高于该限制，尚未给堆外内存、线程栈和运行时开销留下空间。"
+            f"已观察到 OOMKilled。{facts.heap.raw if facts.heap else ''} 高于 "
+            f"{facts.limit.raw if facts.limit else ''} 只能直接证明配置风险，"
+            "不能单独作为本次根因；堆外内存、页缓存和瞬时峰值仍需验证。"
         )
-    elif termination:
+        cause_status: Literal["inference", "speculation"] = "inference"
+        confidence = 0.7
+    elif facts.reason == "OOMKilled":
         cause = (
-            "直接原因是容器发生了 OOMKilled。结合节点 MemoryPressure 状态，应先验证容器是否"
-            "超过自身 memory limit，再排查节点级 OOM 或应用瞬时内存峰值。"
+            "已确认本次终止原因为 OOMKilled。堆外内存、cgroup limit 与节点压力仍待验证，"
+            "不能把文档中的 OOM 词语或 heap/limit 字符串比较当作根因。"
         )
+        cause_status = "inference"
+        confidence = 0.72
+    elif facts.exit_code == 137:
+        cause = (
+            f"已知 exitCode=137 且 reason={facts.reason or '未给出'}；137 不能单独断言 OOMKilled。"
+            "需要补充 terminated.reason、cgroup 内存事件和同一容器的 limit。"
+        )
+        cause_status = "speculation"
+        confidence = 0.4
     else:
         cause = (
-            "OOMKilled 表示容器进程被内存不足机制终止；当前应先区分容器超过 memory limit "
-            "与节点级内存压力，尚不能只凭状态名判断具体诱因。"
+            "现有材料不足以判断本次是否发生 OOMKilled。缺少："
+            + ("、".join(missing_bits) or "同一容器的终止原因、退出码和内存配置")
+            + "。"
         )
+        cause_status = "speculation"
+        confidence = 0.3
 
     return [
         ClaimDraft(
             category="observation",
             text=observation,
-            status="supported" if termination else "inference",
-            confidence=0.95 if termination else 0.7,
-            evidence_ids=observation_ids or official_ids,
+            status="supported" if facts.reason or facts.exit_code is not None else "inference",
+            confidence=0.9 if facts.reason == "OOMKilled" else 0.7,
+            evidence_ids=observation_ids or document_ids,
         ),
         ClaimDraft(
             category="root_cause",
             text=cause,
-            status="inference",
-            confidence=0.92 if heap and limit else 0.78,
-            evidence_ids=evidence_ids,
+            status=cause_status,
+            confidence=confidence,
+            evidence_ids=observation_ids[:1] + document_ids[:1],
         ),
         ClaimDraft(
             category="action",
             text=(
-                f"立即止血：先保存当前 Deployment 配置；优先执行 kubectl{scope} rollout undo "
-                f"deployment/{workload_arg} 回滚到稳定版本。若必须保留当前版本，则将 JVM -Xmx "
-                "调到明显低于容器 memory limit 并为堆外内存留出余量；只有确认节点容量和调度"
-                "空间后，才临时提高 memory limit。"
+                f"建议先保留现场：执行 kubectl{scope} rollout undo {resource}/{workload_arg} "
+                f"回滚该 {kind}。下一步验证容器 working set 是否触及 memory limit，"
+                "以及堆外内存/页缓存是否被计入；不要只根据 Xmx 与 limit 的字符串比较下结论。"
             ),
-            status="inference",
-            confidence=0.78,
-            evidence_ids=evidence_ids,
+            status="inference" if document_ids else "speculation",
+            confidence=0.7,
+            evidence_ids=_evidence_ids(memory_doc, inspection_doc),
         ),
         ClaimDraft(
             category="action",
             text=(
-                f"验证与回滚：执行 kubectl{scope} describe pod 和 kubectl{scope} get pod -w，"
-                "确认 Last State 不再出现 OOMKilled、restartCount 不再增长、Pod 持续 Ready；同时"
-                "监控容器 working set、P95 延迟和错误率。若重启继续增加或延迟/错误率恶化，立即"
-                "恢复变更前的 Deployment。"
+                f"完成单项变更后观察：执行 kubectl{scope} describe pod 和 "
+                f"kubectl{scope} get pod -w，"
+                "核对实际 reason、exitCode 与 restartCount；若指标恶化则回滚该项变更。"
             ),
-            status="inference",
-            confidence=0.76,
-            evidence_ids=evidence_ids,
+            status="inference" if document_ids else "speculation",
+            confidence=0.68,
+            evidence_ids=_evidence_ids(inspection_doc, rollout_doc, memory_doc),
         ),
         ClaimDraft(
             category="risk",
             text=(
-                "仅提高 memory limit 可能把问题转移为节点内存压力或调度失败；仅下调 -Xmx 也可能"
-                "增加 GC 压力。长期应基于峰值 working set 同时校准 JVM 堆、堆外余量、requests、"
-                "limits 和副本容量，并通过压测验证。"
+                "仅提高 memory limit 可能把问题转移为节点内存压力；仅下调 -Xmx 也可能增加 GC 压力。"
+                "在缺少同一容器数值证据时，不要把配置风险写成已证实根因。"
             ),
-            status="inference",
-            confidence=0.7,
-            evidence_ids=evidence_ids,
+            status="inference" if document_ids else "speculation",
+            confidence=0.6,
+            evidence_ids=_evidence_ids(rollout_doc, memory_doc),
         ),
     ]
 
@@ -352,35 +612,30 @@ def _find_evidence(
     return next((item for item in items if regex.search(item[1].text)), None)
 
 
+def _find_distinct_evidence(
+    items: list[tuple[str, Candidate]],
+    pattern: str,
+    *used: tuple[str, Candidate] | None,
+) -> tuple[str, Candidate] | None:
+    """Prefer a matching section from a different canonical document."""
+
+    regex = re.compile(pattern, re.IGNORECASE | re.MULTILINE)
+    used_sections = {item[1].section_id for item in used if item is not None}
+    used_urls = {item[1].citation_url for item in used if item is not None}
+    matching = [item for item in items if regex.search(item[1].text)]
+    passes = ((matching, True), (matching, False), (items, True), (items, False))
+    for candidates, avoid_urls in passes:
+        for item in candidates:
+            if item[1].section_id in used_sections:
+                continue
+            if avoid_urls and item[1].citation_url in used_urls:
+                continue
+            return item
+    return None
+
+
 def _evidence_ids(*items: tuple[str, Candidate] | None) -> list[str]:
     return list(dict.fromkeys(item[0] for item in items if item is not None))
-
-
-def _memory_limit(text: str) -> str | None:
-    match = re.search(
-        r"limits:\s*\n(?:[ \t].*\n){0,8}?[ \t]+memory:\s*[\"']?"
-        r"(\d+(?:\.\d+)?\s*(?:Ki|Mi|Gi|Ti|[kKmMgGtT]))",
-        text,
-    )
-    return match.group(1).replace(" ", "") if match else None
-
-
-def _heap_limit(text: str) -> str | None:
-    match = re.search(r"-Xmx(\d+(?:\.\d+)?[kKmMgG])\b", text)
-    return match.group(1) if match else None
-
-
-def _workload_identity(
-    configuration: tuple[str, Candidate] | None, question: str
-) -> tuple[str | None, str | None]:
-    text = configuration[1].text if configuration else question
-    namespace_match = re.search(r"namespace:\s*([a-z0-9.-]+)", text, re.IGNORECASE)
-    workload = None
-    if configuration and "/" in configuration[1].title:
-        kind, name = configuration[1].title.split("/", 1)
-        if kind.casefold() in {"deployment", "statefulset", "daemonset"}:
-            workload = name
-    return (namespace_match.group(1) if namespace_match else None, workload)
 
 
 def _meaningful_excerpt(text: str, limit: int = 280) -> str:

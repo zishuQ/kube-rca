@@ -22,6 +22,11 @@ class Citation(BaseModel):
     quote_start: int | None = None
     quote_end: int | None = None
     content_sha256: str
+    hash_verified: bool = False
+    quote_located: bool = False
+    support_status: Literal["supported", "unsupported", "unknown"] = "unknown"
+    # `verified` is source-trace only: section hash + exact quote location.
+    # It must not promote a Claim to supported by itself.
     verified: bool
 
 
@@ -33,6 +38,7 @@ class Claim(BaseModel):
     major: bool = True
     confidence: float = Field(ge=0, le=1)
     citation_ids: list[str] = Field(default_factory=list)
+    support_reason: str | None = None
 
 
 class DiagnosticAnswer(BaseModel):
@@ -66,9 +72,11 @@ class EvidenceEdge(BaseModel):
         "RETURNS",
         "RESOURCE_IS_KIND",
         "RESOURCE_IN_NAMESPACE",
-        "RESOURCE_HAS_CONFIGURATION",
-        "ERROR_AFFECTS_RESOURCE",
-        "COMMAND_OPERATES_ON_KIND",
+        "HAS_CONFIGURATION",
+        "EMITS_SIGNAL",
+        "AFFECTS",
+        "REQUIRES",
+        "RESOLVED_BY",
     ]
     data: dict[str, Any] = Field(default_factory=dict)
 

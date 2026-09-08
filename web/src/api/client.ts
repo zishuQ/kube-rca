@@ -1,5 +1,6 @@
 import type {
   DiagnosisInput,
+  DiagnosisHistoryItem,
   DiagnosisResult,
   AgentEvent,
   ModelOverrides,
@@ -9,7 +10,7 @@ import type {
 
 const MODEL_OVERRIDES_STORAGE = "cloud-diag-model-overrides";
 
-const selectableRoles = ["answer", "rewrite", "planner", "grader"] as const;
+const selectableRoles = ["answer", "rewrite", "hyde", "planner", "grader"] as const;
 const ACTIVE_RUN_STORAGE = "cloud-diag-active-run";
 
 export function readModelOverrides(): ModelOverrides {
@@ -55,6 +56,26 @@ export async function diagnose(input: DiagnosisInput, signal?: AbortSignal): Pro
     throw new Error(payload.detail ?? `请求失败：HTTP ${response.status}`);
   }
   return (await response.json()) as DiagnosisResult;
+}
+
+export async function listDiagnoses(limit = 40): Promise<DiagnosisHistoryItem[]> {
+  const response = await fetch(`/api/v1/diagnoses?limit=${encodeURIComponent(String(limit))}`);
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => ({}))) as { detail?: string };
+    throw new Error(payload.detail ?? `读取诊断历史失败：HTTP ${response.status}`);
+  }
+  return (await response.json()) as DiagnosisHistoryItem[];
+}
+
+export async function loadDiagnosis(runId: string): Promise<DiagnosisResult> {
+  const response = await fetch(`/api/v1/diagnoses/${encodeURIComponent(runId)}`);
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => ({}))) as { detail?: string };
+    throw new Error(payload.detail ?? `读取诊断记录失败：HTTP ${response.status}`);
+  }
+  const payload = (await response.json()) as { result?: DiagnosisResult | null };
+  if (!payload.result) throw new Error("该诊断记录没有可恢复的结果");
+  return payload.result;
 }
 
 export async function diagnoseStream(

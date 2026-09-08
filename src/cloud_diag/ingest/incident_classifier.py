@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+import re
+from typing import Protocol
+
+from pydantic import BaseModel, Field, ValidationError
+
+
+class JSONGenerator(Protocol):
+    async def generate_json(self, system: str, user: str) -> dict[str, object]: ...
+
+
+class ClassifiedIncident(BaseModel):
+    question: str = ""
+    logs: list[str] = Field(default_factory=list, max_length=10)
+    yaml: list[str] = Field(default_factory=list, max_length=10)
+    events: list[str] = Field(default_factory=list, max_length=10)
+
+
+class _ClassificationPayload(BaseModel):
+    question: str = ""
+    logs: list[str] = Field(default_factory=list, max_length=10)
+    yaml: list[str] = Field(default_factory=list, max_length=10)
+    events: list[str] = Field(default_factory=list, max_length=10)
+
+
+class IncidentClassifier:
+    """Classify one pasted incident without inventing or rewriting its evidence."""
+
+    def __init__(self, llm: JSONGenerator | None = None) -> None:
+        self.llm = llm
+
+    async def classify(self, raw_input: str) -> ClassifiedIncident:
+        value = raw_input.strip()
+        fallback = _heuristic_classify(value)
+        if not self.llm or not value:
+            return fallback
+        try:
+            payload = await self.llm.generate_json(
+                "You classify one Kubernetes incident paste. Return JSON only. "
+                "Do not summarize, translate, redact, edit, or invent content. "
+                "Put the user's natural-language request in question; copy exact source blocks "
+                "into logs, yaml, or events only when their type is clear. Keep ambiguous lines "
+                "in question so no evidence is discarded.",
+                "Classify this raw user input exactly:\n" + value,
+            )
+            parsed = _ClassificationPayload.model_validate(payload)
+        except (Exception, ValidationError):
+            return fallback
+        result = ClassifiedIncident(
+            question=parsed.question.strip(),
+            logs=_clean_blocks(parsed.logs),
+            yaml=_clean_blocks(parsed.yaml),
+            events=_clean_blocks(parsed.events),
+        )
+        return result if _contains_source(result, value) else fallback
+
+
+def _clean_blocks(values: list[str]) -> list[str]:
+    return list(dict.fromkeys(value.strip() for value in values if value.strip()))
+
+
+def _contains_source(result: ClassifiedIncident, raw_input: str) -> bool:
+    # The model may only return exact fragments from the input. This guards
+    # against accidental evidence fabrication while still allowing grouping.
+    folded = raw_input.casefold()
+    return all(
+        value.casefold() in folded
+        for value in [result.question, *result.logs, *result.yaml, *result.events]
+        if value
+    )
+
+
+def _heuristic_classify(raw_input: str) -> ClassifiedIncident:
+    lines = raw_input.splitlines()
+    yaml_lines = [line for line in lines if re.match(r"^\s*(apiVersion|kind|metadata|spec):", line)]
+    event_lines = [line for line in lines if re.match(r"^\s*(Normal|Warning)\s+\S+\s+", line)]
+    has_yaml = bool(yaml_lines)
+    has_events = bool(event_lines) or "Events:" in raw_input
+    has_logs = bool(
+        re.search(
+            r"\b(ERROR|FATAL|panic|exception|CrashLoopBackOff|OOMKilled)\b",
+            raw_input,
+            re.I,
+        )
+    )
+    question = raw_input
+    return ClassifiedIncident(
+        question=question,
+        logs=[raw_input] if has_logs and not has_yaml and not has_events else [],
+        yaml=[raw_input] if has_yaml and not has_events else [],
+        events=[raw_input] if has_events and not has_yaml else [],
+    )

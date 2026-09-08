@@ -1,0 +1,450 @@
+From: Cloud Native LightRAG Contributors
+Subject: [PATCH] kg: add deterministic extraction and fail-closed strategy hooks
+
+This patch adds a public LightRAG strategy seam used by the cloud-native
+extension. It preserves the normal chunk, status, merge, vector, graph, and
+source-provenance pipeline while allowing extraction and description reduction
+to run without a generative model. Relationship type and graph statistics are
+also exposed for native graph capability and readiness checks.
+
+diff --git a/lightrag/__init__.py b/lightrag/__init__.py
+index a2e0fc0..ac8c653 100644
+--- a/lightrag/__init__.py
++++ b/lightrag/__init__.py
+@@ -8,6 +8,7 @@ __all__ = [
+     "RoleLLMConfig",
+     "RoleSpec",
+     "ROLES",
++    "LLMGenerationDisabledError",
+     "__version__",
+ ]
+ 
+@@ -19,12 +20,25 @@ if TYPE_CHECKING:
+         RoleLLMConfig as RoleLLMConfig,
+         RoleSpec as RoleSpec,
+     )
++    from .strategies import LLMGenerationDisabledError as LLMGenerationDisabledError
+ 
+ 
+-_LAZY_EXPORTS = {"LightRAG", "QueryParam", "RoleLLMConfig", "RoleSpec", "ROLES"}
++_LAZY_EXPORTS = {
++    "LightRAG",
++    "QueryParam",
++    "RoleLLMConfig",
++    "RoleSpec",
++    "ROLES",
++    "LLMGenerationDisabledError",
++}
+ 
+ 
+ def __getattr__(name: str) -> Any:
++    if name == "LLMGenerationDisabledError":
++        from .strategies import LLMGenerationDisabledError
++
++        globals()[name] = LLMGenerationDisabledError
++        return LLMGenerationDisabledError
+     if name in _LAZY_EXPORTS:
+         from .lightrag import LightRAG, QueryParam, RoleLLMConfig, RoleSpec, ROLES
+ 
+diff --git a/lightrag/lightrag.py b/lightrag/lightrag.py
+index dfd6570..ee86e65 100644
+--- a/lightrag/lightrag.py
++++ b/lightrag/lightrag.py
+@@ -183,6 +183,7 @@ from lightrag.llm_roles import (
+     _RoleLLMMixin,
+     _RoleLLMState,
+ )
++from lightrag.strategies import normalize_strategy_name
+ from lightrag.storage_migrations import _StorageMigrationMixin
+ 
+ # use the .env that is inside the current folder
+@@ -1023,8 +1024,52 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
+             )
+             for spec in ROLES
+         }
++        # Strategy callables intentionally live outside dataclass fields so
++        # ``asdict`` never deep-copies a closure supplied by an extension.
++        global_config["kg_extraction_strategy"] = getattr(
++            self, "_kg_extraction_strategy", None
++        )
++        global_config["description_reducer"] = getattr(
++            self, "_description_reducer", None
++        )
++        global_config["generation_enabled"] = self.generation_enabled
+         return global_config
+ 
++    def register_extraction_strategy(
++        self, name: str, strategy: Callable[..., object]
++    ) -> None:
++        """Register a public replacement for LLM entity/relation extraction.
++
++        The strategy receives keyword arguments documented by
++        :func:`lightrag.strategies.run_extraction_strategy` and must return
++        LightRAG's ordinary per-chunk node/edge result list.  Its output goes
++        through the normal status, merge, vector, graph, and provenance paths.
++        """
++
++        if not callable(strategy):
++            raise TypeError("extraction strategy must be callable")
++        self._kg_extraction_strategy_name = normalize_strategy_name(name)
++        self._kg_extraction_strategy = strategy
++
++    def register_description_reducer(
++        self, name: str, reducer: Callable[..., object]
++    ) -> None:
++        """Register a public reducer for merged entity and relation descriptions."""
++
++        if not callable(reducer):
++            raise TypeError("description reducer must be callable")
++        self._description_reducer_name = normalize_strategy_name(name)
++        self._description_reducer = reducer
++
++    def get_kg_strategy_status(self) -> dict[str, object]:
++        """Return the strategy and generation state for capability endpoints."""
++
++        return {
++            "kg_extractor": getattr(self, "_kg_extraction_strategy_name", "llm"),
++            "description_reducer": getattr(self, "_description_reducer_name", "llm"),
++            "generation_enabled": self.generation_enabled,
++        }
++
+     def _build_role_llm_cache_identity(
+         self, role: str, state: _RoleLLMState | None
+     ) -> dict[str, Any]:
+@@ -1053,6 +1098,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
+                 "Set addon_params={'entity_types_guidance': '...'} or replace the prompt template."
+             )
+ 
++        # These attributes are intentionally non-dataclass runtime state.  An
++        # installed extension may replace the two strategies after construction
++        # without changing LightRAG's public ingestion API.
++        self._kg_extraction_strategy: Callable[..., object] | None = None
++        self._kg_extraction_strategy_name = "llm"
++        self._description_reducer: Callable[..., object] | None = None
++        self._description_reducer_name = "llm"
++        self._generation_enabled = True
++
+         self._replace_addon_params(addon_params, mark_dirty=False)
+         self._apply_chunk_size_overlay()
+         self._refresh_addon_params_cache()
+@@ -1268,7 +1322,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
+             namespace=NameSpace.VECTOR_STORE_RELATIONSHIPS,
+             workspace=self.workspace,
+             embedding_func=self.embedding_func,
+-            meta_fields={"src_id", "tgt_id", "source_id", "content", "file_path"},
++            meta_fields={
++                "src_id",
++                "tgt_id",
++                "source_id",
++                "content",
++                "file_path",
++                "relation_type",
++            },
+         )
+         self.chunks_vdb: BaseVectorStorage = self.vector_db_storage_cls(  # type: ignore
+             namespace=NameSpace.VECTOR_STORE_CHUNKS,
+@@ -1508,6 +1569,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
+         text = await self.chunk_entity_relation_graph.get_all_labels()
+         return text
+ 
++    async def get_graph_statistics(self) -> dict[str, int]:
++        """Return exact native graph counts for readiness and capability checks."""
++
++        nodes, edges = await asyncio.gather(
++            self.chunk_entity_relation_graph.get_all_nodes(),
++            self.chunk_entity_relation_graph.get_all_edges(),
++        )
++        return {"node_count": len(nodes), "relation_count": len(edges)}
++
+     async def get_knowledge_graph(
+         self,
+         node_label: str,
+diff --git a/lightrag/llm_roles.py b/lightrag/llm_roles.py
+index e90d2a3..c00df81 100644
+--- a/lightrag/llm_roles.py
++++ b/lightrag/llm_roles.py
+@@ -22,6 +22,7 @@ from lightrag.utils import (
+     logger,
+     priority_limit_async_func_call,
+ )
++from lightrag.strategies import LLMGenerationDisabledError, disabled_llm_adapter
+ 
+ 
+ def _optional_env_int(env_key: str) -> int | None:
+@@ -120,6 +121,29 @@ class _RoleLLMMixin:
+     # ``provider_options``.
+     _SAFE_OPTION_KEYS = {"thinking_token_budget"}
+ 
++    @property
++    def generation_enabled(self) -> bool:
++        """Whether this instance may invoke any configured generation role."""
++
++        return bool(getattr(self, "_generation_enabled", True))
++
++    def disable_llm_generation(self) -> None:
++        """Install a fail-closed adapter for every LLM role.
++
++        This public startup-time API is intentionally one-way.  A deployment
++        that opts out of LightRAG generation must recreate the instance to
++        re-enable it, preventing a later role-config update from accidentally
++        restoring provider access.
++        """
++
++        self._generation_enabled = False
++        self.llm_model_func = disabled_llm_adapter
++        for state in self._role_llm_states.values():
++            state.raw_func = disabled_llm_adapter
++            state.kwargs = {}
++            state.wrapped = disabled_llm_adapter
++            state.metadata["generation_disabled"] = True
++
+     @staticmethod
+     def _normalize_llm_role(role: str) -> str:
+         normalized = role.strip().lower()
+@@ -287,6 +311,8 @@ class _RoleLLMMixin:
+         api_key: str | None = None,
+         provider_options: dict[str, Any] | None = None,
+     ) -> Callable[..., object] | None:
++        if not self.generation_enabled:
++            raise LLMGenerationDisabledError()
+         role = self._normalize_llm_role(role)
+         state = self._role_llm_states[role]
+         old_wrapped = state.wrapped
+diff --git a/lightrag/operate.py b/lightrag/operate.py
+index 9fc4c93..52c74e9 100644
+--- a/lightrag/operate.py
++++ b/lightrag/operate.py
+@@ -92,6 +92,7 @@ from lightrag.kg.shared_storage import (
+     append_pipeline_history,
+     get_storage_keyed_lock,
+ )
++from lightrag.strategies import run_description_reducer, run_extraction_strategy
+ import time
+ from dotenv import load_dotenv
+ 
+@@ -371,6 +372,19 @@ async def _handle_entity_relation_summary(
+     if not description_list:
+         return "", False
+ 
++    reducer = global_config.get("description_reducer")
++    if reducer is not None:
++        description = await run_description_reducer(
++            reducer,
++            description_type=description_type,
++            entity_or_relation_name=entity_or_relation_name,
++            descriptions=description_list,
++            separator=separator,
++            global_config=global_config,
++            llm_response_cache=llm_response_cache,
++        )
++        return sanitize_text_for_encoding(description), False
++
+     # If only one description, return it directly (no need for LLM call)
+     # Still sanitize: descriptions read back from existing graph nodes (or
+     # injected by non-extraction producers) may carry XML-illegal control
+@@ -2589,6 +2603,7 @@ async def _merge_edges_then_upsert(
+         already_source_ids = []
+         already_description = []
+         already_keywords = []
++        already_relation_types = []
+         already_file_paths = []
+ 
+         # 1. Get existing edge data from graph storage
+@@ -2625,6 +2640,11 @@ async def _merge_edges_then_upsert(
+                         )
+                     )
+ 
++                if already_edge.get("relation_type"):
++                    already_relation_types.extend(
++                        str(already_edge["relation_type"]).split(",")
++                    )
++
+         new_source_ids = [dp["source_id"] for dp in edges_data if dp.get("source_id")]
+ 
+         storage_key = make_relation_chunk_key(src_id, tgt_id)
+@@ -2764,6 +2784,18 @@ async def _merge_edges_then_upsert(
+         # Join all unique keywords with commas
+         keywords = ",".join(sorted(all_keywords))
+ 
++        relation_types = {
++            relation_type.strip()
++            for relation_type in already_relation_types
++            if relation_type and relation_type.strip()
++        }
++        relation_types.update(
++            str(edge.get("relation_type")).strip()
++            for edge in edges_data
++            if edge.get("relation_type") and str(edge.get("relation_type")).strip()
++        )
++        relation_type = ",".join(sorted(relation_types))
++
+         # 7. Deduplicate by description, keeping first occurrence in the same document
+         unique_edges = {}
+         for i, dp in enumerate(edges_data, start=1):
+@@ -3101,6 +3133,7 @@ async def _merge_edges_then_upsert(
+                 weight=weight,
+                 description=description,
+                 keywords=keywords,
++                relation_type=relation_type,
+                 source_id=source_id,
+                 file_path=file_path,
+                 created_at=edge_created_at,
+@@ -3120,6 +3153,7 @@ async def _merge_edges_then_upsert(
+             tgt_id=tgt_id,
+             description=description,
+             keywords=keywords,
++            relation_type=relation_type,
+             source_id=source_id,
+             file_path=file_path,
+             created_at=edge_created_at,
+@@ -3152,6 +3186,7 @@ async def _merge_edges_then_upsert(
+                     "source_id": source_id,
+                     "content": rel_content,
+                     "keywords": keywords,
++                    "relation_type": relation_type,
+                     "description": description,
+                     "weight": weight,
+                     "file_path": file_path,
+@@ -3572,6 +3607,18 @@ async def extract_entities(
+                     "User cancelled during entity extraction"
+                 )
+ 
++    extraction_strategy = global_config.get("kg_extraction_strategy")
++    if extraction_strategy is not None:
++        return await run_extraction_strategy(
++            extraction_strategy,
++            chunks=chunks,
++            global_config=global_config,
++            pipeline_status=pipeline_status,
++            pipeline_status_lock=pipeline_status_lock,
++            llm_response_cache=llm_response_cache,
++            text_chunks_storage=text_chunks_storage,
++        )
++
+     # Operation-scoped status logger shared by all chunk tasks: the first
+     # history write fetches the shared list once; every per-chunk log is then
+     # a single extend on the cached handle.
+diff --git a/lightrag/strategies.py b/lightrag/strategies.py
+new file mode 100644
+index 0000000..d9c1c91
+--- /dev/null
++++ b/lightrag/strategies.py
+@@ -0,0 +1,87 @@
++"""Public hooks for deterministic KG extraction and description reduction."""
++
++from __future__ import annotations
++
++import inspect
++from collections.abc import Mapping, Sequence
++from typing import Any, Callable
++
++
++class LLMGenerationDisabledError(RuntimeError):
++    """Raised whenever generation is attempted after an explicit disable."""
++
++    code = "LLM_DISABLED"
++
++    def __init__(self) -> None:
++        super().__init__("LLM_DISABLED: LightRAG generation is disabled by configuration")
++
++
++async def disabled_llm_adapter(*_: Any, **__: Any) -> str:
++    """Fail closed instead of silently routing an unexpected call to a provider."""
++
++    raise LLMGenerationDisabledError()
++
++
++def normalize_strategy_name(name: str) -> str:
++    """Validate a strategy name used in API-visible capability metadata."""
++
++    normalized = name.strip().lower()
++    if not normalized:
++        raise ValueError("strategy name must be non-empty")
++    if any(char not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for char in normalized):
++        raise ValueError("strategy name may contain only lowercase letters, digits, '_' and '-'")
++    return normalized
++
++
++async def run_extraction_strategy(
++    strategy: Callable[..., object],
++    *,
++    chunks: Mapping[str, Mapping[str, Any]],
++    global_config: Mapping[str, Any],
++    pipeline_status: dict | None,
++    pipeline_status_lock: Any,
++    llm_response_cache: Any,
++    text_chunks_storage: Any,
++) -> list:
++    """Invoke a public extraction strategy and validate its LightRAG result."""
++
++    result = strategy(
++        chunks=chunks,
++        global_config=global_config,
++        pipeline_status=pipeline_status,
++        pipeline_status_lock=pipeline_status_lock,
++        llm_response_cache=llm_response_cache,
++        text_chunks_storage=text_chunks_storage,
++    )
++    if inspect.isawaitable(result):
++        result = await result
++    if not isinstance(result, list):
++        raise TypeError("extraction strategy must return a list of chunk result tuples")
++    return result
++
++
++async def run_description_reducer(
++    reducer: Callable[..., object],
++    *,
++    description_type: str,
++    entity_or_relation_name: str,
++    descriptions: Sequence[str],
++    separator: str,
++    global_config: Mapping[str, Any],
++    llm_response_cache: Any,
++) -> str:
++    """Invoke a public reducer strategy and validate its persistent description."""
++
++    result = reducer(
++        description_type=description_type,
++        entity_or_relation_name=entity_or_relation_name,
++        descriptions=descriptions,
++        separator=separator,
++        global_config=global_config,
++        llm_response_cache=llm_response_cache,
++    )
++    if inspect.isawaitable(result):
++        result = await result
++    if not isinstance(result, str):
++        raise TypeError("description reducer must return a string")
++    return result
+diff --git a/lightrag/utils.py b/lightrag/utils.py
+index 6f626b7..03dd44b 100644
+--- a/lightrag/utils.py
++++ b/lightrag/utils.py
+@@ -5315,6 +5315,7 @@ def convert_to_user_format(
+                     "tgt_id": original_relation.get("tgt_id", entity2),
+                     "description": original_relation.get("description", ""),
+                     "keywords": original_relation.get("keywords", ""),
++                    "relation_type": original_relation.get("relation_type", ""),
+                     "weight": original_relation.get("weight", 1.0),
+                     "source_id": original_relation.get("source_id", ""),
+                     "file_path": original_relation.get("file_path", "unknown_source"),
+@@ -5329,6 +5330,7 @@ def convert_to_user_format(
+                     "tgt_id": entity2,
+                     "description": relation.get("description", ""),
+                     "keywords": relation.get("keywords", ""),
++                    "relation_type": relation.get("relation_type", ""),
+                     "weight": relation.get("weight", 1.0),
+                     "source_id": relation.get("source_id", ""),
+                     "file_path": relation.get("file_path", "unknown_source"),
+diff --git a/lightrag/kg/neo4j_impl.py b/lightrag/kg/neo4j_impl.py
+index aa13917..a25b884 100644
+--- a/lightrag/kg/neo4j_impl.py
++++ b/lightrag/kg/neo4j_impl.py
+@@ -1841,5 +1841,5 @@ class Neo4JStorage(BaseGraphStorage):
+         ) as session:
+             query = f"""
+-            MATCH (a:`{workspace_label}`)-[r]-(b:`{workspace_label}`)
++            MATCH (a:`{workspace_label}`)-[r]->(b:`{workspace_label}`)
+             RETURN DISTINCT a.entity_id AS source, b.entity_id AS target, properties(r) AS properties
+             """

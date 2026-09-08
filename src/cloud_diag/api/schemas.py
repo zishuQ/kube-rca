@@ -15,6 +15,11 @@ class IngestionStatus(BaseModel):
     job_id: str
     track_id: str | None
     local_status: str
+    aggregate_status: str | None = None
+    failed_count: int | None = None
+    processed_count: int | None = None
+    total_count: int | None = None
+    query_error: str | None = None
     lightrag_status: dict[str, object] | None = None
 
 
@@ -23,4 +28,10 @@ class HealthResponse(BaseModel):
     database: str
     lightrag: str
     version: str
-
+    postgres: str = "unknown"
+    qdrant: str = "unknown"
+    neo4j: str = "unknown"
+    embedding: str = "unknown"
+    provider: str = "not_configured"
+    graph_ready: bool = False
+    reranker: str = "disabled"

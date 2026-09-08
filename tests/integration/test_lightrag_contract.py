@@ -8,7 +8,7 @@ from cloud_diag.clients.lightrag import LightRAGClient
 from cloud_diag.config import LightRAGSettings
 
 
-async def test_lightrag_rest_contract_for_insert_and_query_data() -> None:
+async def test_lightrag_native_data_contract_never_calls_generation_route() -> None:
     seen: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -26,38 +26,51 @@ async def test_lightrag_rest_contract_for_insert_and_query_data() -> None:
                     "source_build": True,
                     "core_indexing_overridden": False,
                     "core_retrieval_overridden": False,
+                    "kg_extractor": "spacy_rules",
+                    "description_reducer": "deterministic",
+                    "generation_enabled": False,
+                    "storage_backends": {
+                        "kv": "PGKVStorage",
+                        "doc_status": "PGDocStatusStorage",
+                        "vector": "QdrantVectorDBStorage",
+                        "graph": "Neo4JStorage",
+                    },
+                    "graph_ready": True,
+                    "entity_count": 4,
+                    "relationship_count": 3,
                     "retrieval_modes": ["local", "global", "hybrid", "naive", "mix"],
-                    "chunk_strategies": [
-                        "token_size",
-                        "recursive_character",
-                        "semantic_vector",
-                        "paragraph_semantic",
-                    ],
+                    "chunk_strategies": ["recursive_character"],
                     "contracts": {
                         "insert_texts": "/documents/texts",
                         "track_status": "/documents/track_status/{track_id}",
                         "query_data": "/query/data",
-                        "query": "/query",
                     },
                 },
             )
         payload = json.loads(request.content)
         if request.url.path == "/documents/texts":
-            assert payload["chunking"]["strategy"] == "recursive_character"
-            assert payload["chunking"]["params"]["chunk_token_size"] == 900
             assert payload["file_sources"] == ["src__sec.md"]
             return httpx.Response(200, json={"track_id": "track-1", "status": "queued"})
         if request.url.path == "/query/data":
             assert payload["mode"] == "mix"
             assert payload["enable_rerank"] is False
+            assert payload["hl_keywords"]
+            assert payload["ll_keywords"]
             return httpx.Response(
                 200,
                 json={
                     "status": "success",
-                    "message": "Query processed successfully",
                     "data": {
-                        "entities": [{"entity_name": "Pod", "entity_type": "RESOURCE"}],
-                        "relationships": [],
+                        "entities": [{"entity_name": "Pod", "entity_type": "resource_kind"}],
+                        "relationships": [
+                            {
+                                "src_id": "OOMKilled",
+                                "tgt_id": "Pod",
+                                "relation_type": "AFFECTS",
+                                "source_id": "chunk-1",
+                                "file_path": "src__sec.md",
+                            }
+                        ],
                         "chunks": [
                             {
                                 "content": "CrashLoopBackOff evidence",
@@ -66,57 +79,28 @@ async def test_lightrag_rest_contract_for_insert_and_query_data() -> None:
                                 "reference_id": "1",
                             }
                         ],
-                        "references": [
-                            {"reference_id": "1", "file_path": "src__sec.md", "content": ["x"]}
-                        ],
                     },
-                    "metadata": {"query_mode": "mix"},
                 },
             )
-        if request.url.path == "/query":
-            assert payload["enable_rerank"] is True
-            assert payload["include_references"] is True
-            return httpx.Response(
-                200,
-                json={
-                    "response": "Use the cited evidence.",
-                    "references": [
-                        {
-                            "reference_id": "1",
-                            "file_path": "src__sec.md",
-                            "content": ["CrashLoopBackOff evidence"],
-                        }
-                    ],
-                    "response_time": 0.5,
-                },
-            )
-        raise AssertionError(request.url.path)
+        raise AssertionError(f"unexpected LightRAG route: {request.url.path}")
 
     client = LightRAGClient(
         LightRAGSettings(base_url="http://lightrag.test", api_key="secret"),
         httpx.MockTransport(handler),
     )
     inserted = await client.insert_texts(
-        ["text"],
-        ["src__sec.md"],
-        {"strategy": "recursive_character", "params": {"chunk_token_size": 900}},
+        ["text"], ["src__sec.md"], {"strategy": "recursive_character"}
     )
     queried = await client.query_data("CrashLoopBackOff", "mix")
-    generated = await client.query("CrashLoopBackOff", "mix", enable_rerank=True)
     capabilities = await client.verify_compatibility()
     await client.close()
+
     assert inserted.track_id == "track-1"
     assert queried.data.chunks[0].reference_id == "1"
-    assert queried.data.entities[0].entity_name == "Pod"
-    assert generated.references[0].content == ["CrashLoopBackOff evidence"]
+    assert queried.data.relationships[0].relation_type == "AFFECTS"
     assert capabilities is not None
-    assert capabilities.source_build is True
-    assert seen == [
-        "/documents/texts",
-        "/query/data",
-        "/query",
-        "/cloud-native/v1/capabilities",
-    ]
+    assert capabilities.graph_ready is True
+    assert all(path != "/" + "query" for path in seen)
 
 
 async def test_lightrag_client_recovers_tracks_by_file_source() -> None:
@@ -138,5 +122,4 @@ async def test_lightrag_client_recovers_tracks_by_file_source() -> None:
     )
     found = await client.find_document_tracks(["section-a.md", "section-b.md"])
     await client.close()
-
     assert found == {"section-a.md": "track-1", "section-b.md": "track-1"}

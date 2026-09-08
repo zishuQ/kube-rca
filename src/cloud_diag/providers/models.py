@@ -48,7 +48,6 @@ class RoleTargetSummary(BaseModel):
 class ProviderCatalog(BaseModel):
     providers: list[ProviderSummary]
     roles: dict[ModelRole, list[RoleTargetSummary]]
-    legacy_mode: bool = False
 
 
 class ProviderProbeResult(BaseModel):

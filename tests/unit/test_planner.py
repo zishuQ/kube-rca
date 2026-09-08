@@ -32,10 +32,14 @@ def candidate(retriever: str, rank: int = 1) -> Candidate:
 
 
 class FakeEngine:
-    async def search_bm25(self, _variant: QueryVariant) -> RetrievalBundle:
+    async def search_bm25(
+        self, _variant: QueryVariant, scope: object | None = None
+    ) -> RetrievalBundle:
         return RetrievalBundle(candidates=[candidate("bm25")])
 
-    async def search_lightrag(self, _variant: QueryVariant, mode: str) -> RetrievalBundle:
+    async def search_lightrag(
+        self, _variant: QueryVariant, mode: str, scope: object | None = None
+    ) -> RetrievalBundle:
         return RetrievalBundle(
             candidates=[candidate(f"lightrag_{mode}")],
             entities=[{"entity_name": "Pod"}] if mode == "mix" else [],
@@ -45,7 +49,13 @@ class FakeEngine:
         return RetrievalBundle(candidates=[candidate("alignment")])
 
     async def finalize(
-        self, _query: str, bundles: list[RetrievalBundle], *, degraded: bool = False
+        self,
+        _query: str,
+        bundles: list[RetrievalBundle],
+        *,
+        degraded: bool = False,
+        limit: int | None = None,
+        **_: object,
     ) -> RetrievalBundle:
         return RetrievalBundle(
             candidates=[item for bundle in bundles for item in bundle.candidates],

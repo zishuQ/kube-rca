@@ -2,13 +2,9 @@ import { FormEvent, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   ChevronDown,
-  FileCode2,
   Layers3,
   LoaderCircle,
-  Paperclip,
-  SlidersHorizontal,
-  ShieldCheck,
-  X
+  SlidersHorizontal
 } from "lucide-react";
 
 import type { DiagnosisInput, ModelOverrides } from "../api/types";
@@ -32,27 +28,19 @@ const depthOptions: Array<{ value: Depth; label: string; description: string }> 
 ];
 
 export function QueryPanel({ compact = false, loading, question, onQuestionChange, onSubmit, onOpenModelSettings, modelOverrides }: Props) {
-  const [logs, setLogs] = useState("");
-  const [yaml, setYaml] = useState("");
-  const [events, setEvents] = useState("");
   const [depth, setDepth] = useState<Depth>("auto");
-  const [contextOpen, setContextOpen] = useState(false);
   const [depthOpen, setDepthOpen] = useState(false);
   const questionElement = useRef<HTMLTextAreaElement>(null);
   const submitQuestion = useRef<() => void>(() => undefined);
 
   const selectedDepth = depthOptions.find((item) => item.value === depth) ?? depthOptions[0];
-  const contextCount = [logs, yaml, events].filter((item) => item.trim().length > 0).length;
 
   submitQuestion.current = () => {
     if (loading || question.trim().length < 2) return;
     onSubmit({
       question: question.trim(),
-      artifacts: {
-        logs: logs.trim() ? [logs] : [],
-        yaml: yaml.trim() ? [yaml] : [],
-        events: events.trim() ? [events] : []
-      },
+      raw_input: question.trim(),
+      artifacts: { logs: [], yaml: [], events: [] },
       ...(depth === "auto" ? {} : { force_depth: depth }),
       ...(Object.keys(modelOverrides).length ? { model_overrides: modelOverrides } : {})
     });
@@ -88,55 +76,11 @@ export function QueryPanel({ compact = false, loading, question, onQuestionChang
         rows={compact ? 2 : 4}
         value={question}
         onChange={(event) => onQuestionChange(event.target.value)}
-        placeholder={compact ? "继续追问，或补充新的日志与现象…" : "描述故障现象，粘贴错误码，或直接提问…"}
+        placeholder={compact ? "继续追问，或直接粘贴新的日志、YAML、Events…" : "直接描述问题，或整段粘贴日志、YAML、kubectl describe 输出…"}
       />
-
-      {contextOpen && (
-        <section className="composer__drawer" aria-label="诊断上下文">
-          <header className="drawer-header">
-            <div>
-              <FileCode2 size={17} aria-hidden="true" />
-              <div>
-                <strong>添加诊断上下文</strong>
-                <span>支持 Logs、YAML 和 Kubernetes Events</span>
-              </div>
-            </div>
-            <button className="icon-button" type="button" onClick={() => setContextOpen(false)} title="关闭上下文面板">
-              <X size={17} aria-hidden="true" />
-            </button>
-          </header>
-          <div className="artifact-grid">
-            <label>
-              <span className="field-label">Logs</span>
-              <textarea rows={6} value={logs} onChange={(event) => setLogs(event.target.value)} placeholder="粘贴容器日志…" />
-            </label>
-            <label>
-              <span className="field-label">YAML</span>
-              <textarea rows={6} value={yaml} onChange={(event) => setYaml(event.target.value)} placeholder="粘贴 Deployment、Pod 或 values.yaml…" />
-            </label>
-            <label>
-              <span className="field-label">Events</span>
-              <textarea rows={6} value={events} onChange={(event) => setEvents(event.target.value)} placeholder="粘贴 kubectl describe 中的 Events…" />
-            </label>
-          </div>
-          <p className="privacy-note"><ShieldCheck size={14} aria-hidden="true" /> 常见 Token、密码、证书和私钥会在检索前脱敏。</p>
-        </section>
-      )}
 
       <footer className="composer__footer">
         <div className="composer__tools">
-          <button
-            className={`tool-button${contextOpen ? " is-active" : ""}`}
-            type="button"
-            onClick={() => {
-              setContextOpen((value) => !value);
-            }}
-            aria-expanded={contextOpen}
-          >
-            <Paperclip size={17} aria-hidden="true" />
-            <span>{contextCount ? `${contextCount} 项上下文` : "添加上下文"}</span>
-          </button>
-
           <div className="depth-control">
             <button
               className={`tool-button${depthOpen ? " is-active" : ""}`}

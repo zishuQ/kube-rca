@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  History,
   Menu,
   Moon,
   PanelLeftClose,
@@ -13,8 +14,8 @@ import {
   X
 } from "lucide-react";
 
-import { diagnose, diagnoseStream, listProviders, normalizeModelOverrides, readModelOverrides, saveModelOverrides } from "../api/client";
-import type { AgentEvent, DiagnosisInput, DiagnosisResult, ModelOverrides } from "../api/types";
+import { diagnose, diagnoseStream, listDiagnoses, listProviders, loadDiagnosis, normalizeModelOverrides, readModelOverrides, saveModelOverrides } from "../api/client";
+import type { AgentEvent, DiagnosisHistoryItem, DiagnosisInput, DiagnosisResult, ModelOverrides } from "../api/types";
 import { AgentProgress } from "../components/AgentProgress";
 import { CitationPanel } from "../components/CitationPanel";
 import { DiagnosisView } from "../components/DiagnosisView";
@@ -49,6 +50,8 @@ export function DiagnosePage() {
   const [modelOverrides, setModelOverrides] = useState<ModelOverrides>(() => readModelOverrides());
   const [modelConfigurationReady, setModelConfigurationReady] = useState(false);
   const [agentEvent, setAgentEvent] = useState<AgentEvent | null>(null);
+  const [history, setHistory] = useState<DiagnosisHistoryItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const activeRequest = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -79,6 +82,19 @@ export function DiagnosePage() {
     };
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    setHistoryLoading(true);
+    void listDiagnoses().then((items) => {
+      if (!cancelled) setHistory(items);
+    }).catch(() => {
+      if (!cancelled) setHistory([]);
+    }).finally(() => {
+      if (!cancelled) setHistoryLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
   async function submit(input: DiagnosisInput) {
     if (activeRequest.current) return;
     const controller = new AbortController();
@@ -92,8 +108,9 @@ export function DiagnosePage() {
         ? await diagnoseStream(input, setAgentEvent, controller.signal)
         : await diagnose(input, controller.signal);
       setResult(nextResult);
+      void listDiagnoses().then(setHistory).catch(() => undefined);
       setQuestion("");
-      setTab("citations");
+      setTab(nextResult.route.depth === "deep" ? "graph" : "citations");
     } catch (value) {
       if (value instanceof DOMException && value.name === "AbortError") return;
       setError(value instanceof Error ? value.message : "诊断请求失败");
@@ -102,6 +119,25 @@ export function DiagnosePage() {
         activeRequest.current = null;
         setLoading(false);
       }
+    }
+  }
+
+  async function openHistory(item: DiagnosisHistoryItem) {
+    if (loading) return;
+    setError(null);
+    try {
+      const restored = await loadDiagnosis(item.id);
+      setResult(restored);
+      setQuestion("");
+      setLastInput({
+        question: item.query,
+        artifacts: { logs: [], yaml: [], events: [] },
+        force_depth: restored.route.depth,
+      });
+      setTab(restored.route.depth === "deep" ? "graph" : "citations");
+      setSidebarOpen(false);
+    } catch (value) {
+      setError(value instanceof Error ? value.message : "读取诊断记录失败");
     }
   }
 
@@ -117,9 +153,7 @@ export function DiagnosePage() {
     setSidebarOpen(false);
   }
 
-  const artifactCount = lastInput
-    ? lastInput.artifacts.logs.length + lastInput.artifacts.yaml.length + lastInput.artifacts.events.length
-    : 0;
+  const artifactCount = lastInput?.raw_input ? 1 : 0;
   const activeModelOverrides = modelConfigurationReady ? modelOverrides : {};
 
   return (
@@ -147,9 +181,31 @@ export function DiagnosePage() {
           </button>
         </nav>
 
+        <section className="history-panel" aria-label="诊断历史">
+          <div className="history-panel__heading"><History size={15} aria-hidden="true" /><span>诊断历史</span></div>
+          {historyLoading && <div className="history-empty">正在读取…</div>}
+          {!historyLoading && history.length === 0 && <div className="history-empty">暂无历史记录</div>}
+          {!historyLoading && history.length > 0 && (
+            <div className="history-list">
+              {history.map((item) => (
+                <button
+                  type="button"
+                  className={`history-item${result?.run_id === item.id ? " is-active" : ""}`}
+                  key={item.id}
+                  onClick={() => void openHistory(item)}
+                  title={item.query}
+                >
+                  <span className="history-item__query">{item.query}</span>
+                  <small>{item.route === "deep" ? "Deep" : "Fast"} · {formatHistoryDate(item.started_at)}</small>
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+
         <div className="sidebar__scope sidebar__products">
           <span>知识范围</span>
-          <div>Kubernetes 官方文档</div>
+          <div>Kubernetes 资料库</div>
         </div>
 
         <div className="sidebar__footer">
@@ -222,7 +278,7 @@ export function DiagnosePage() {
               <div className="message__content">
                 <span className="message__author">诊断请求</span>
                 <p>{lastInput?.question}</p>
-                {artifactCount > 0 && <small><FileCode2Inline /> 已附加 {artifactCount} 项 Logs / YAML / Events</small>}
+                {artifactCount > 0 && <small><FileCode2Inline /> 已自动识别粘贴内容中的日志、YAML 和 Events</small>}
               </div>
             </article>
 
@@ -239,15 +295,15 @@ export function DiagnosePage() {
             <section className="evidence-card">
               <header className="evidence-card__header">
                 <div><h2>证据与检索过程</h2></div>
-                <span className="evidence-count">{result.answer.citations.length} 条引用</span>
+                <span className="evidence-count">已引用 {new Set(result.answer.citations.map((citation) => citation.section_id)).size} 个文档</span>
               </header>
               <nav className="tabs" aria-label="证据视图">
-                <button className={tab === "citations" ? "active" : ""} onClick={() => setTab("citations")}><Quote size={16} aria-hidden="true" />官方引用</button>
+                <button className={tab === "citations" ? "active" : ""} onClick={() => setTab("citations")}><Quote size={16} aria-hidden="true" />资料引用</button>
                 <button className={tab === "graph" ? "active" : ""} onClick={() => setTab("graph")}><Share2 size={16} aria-hidden="true" />证据关系图</button>
                 <button className={tab === "trace" ? "active" : ""} onClick={() => setTab("trace")}><Route size={16} aria-hidden="true" />检索轨迹</button>
               </nav>
               {tab === "citations" && <CitationPanel citations={result.answer.citations} />}
-              {tab === "graph" && <EvidenceGraph nodes={result.evidence_graph.nodes} edges={result.evidence_graph.edges} />}
+              {tab === "graph" && <EvidenceGraph nodes={result.evidence_graph.nodes} edges={result.evidence_graph.edges} retrievalTrace={result.retrieval_trace} />}
               {tab === "trace" && <RetrievalTrace result={result} />}
             </section>
 
@@ -281,4 +337,10 @@ export function DiagnosePage() {
 
 function FileCode2Inline() {
   return <span className="attachment-dot" aria-hidden="true" />;
+}
+
+function formatHistoryDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.valueOf())) return "刚刚";
+  return new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(date);
 }

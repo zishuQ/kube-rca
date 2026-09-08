@@ -29,15 +29,27 @@ class PlannerBudget:
         return int((time.monotonic() - self.started) * 1000)
 
     @property
-    def remaining_seconds(self) -> float | None:
+    def deadline(self) -> float | None:
         if self.max_elapsed_ms is None:
             return None
-        return max(0.001, (self.max_elapsed_ms - self.elapsed_ms) / 1000)
+        return self.started + self.max_elapsed_ms / 1000
+
+    @property
+    def remaining_seconds(self) -> float | None:
+        if self.deadline is None:
+            return None
+        return self.deadline - time.monotonic()
+
+    def remaining_for(self, reserve_seconds: float = 0.05) -> float | None:
+        remaining = self.remaining_seconds
+        if remaining is None:
+            return None
+        return remaining - reserve_seconds
 
     def consume_step(self) -> None:
         if self.steps >= self.max_steps:
             raise BudgetExceeded("MAX_STEPS")
-        if self.max_elapsed_ms is not None and self.elapsed_ms >= self.max_elapsed_ms:
+        if self.remaining_seconds is not None and self.remaining_seconds <= 0:
             raise BudgetExceeded("MAX_ELAPSED")
         self.steps += 1
 
@@ -68,5 +80,7 @@ async def optional_timeout(seconds: float | None) -> AsyncIterator[None]:
     if seconds is None:
         yield
         return
+    if seconds <= 0:
+        raise TimeoutError()
     async with asyncio.timeout(seconds):
         yield

@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from cloud_diag.api.deps import get_container, require_api_key
 from cloud_diag.api.schemas import IngestionStatus, IngestRequest
 from cloud_diag.ingest.service import IngestionResult
+from cloud_diag.ingest.status import aggregate_ingestion_status
 
 router = APIRouter(
     prefix="/api/v1/ingest",
@@ -32,37 +33,62 @@ async def ingest(payload: IngestRequest, request: Request) -> IngestionResult:
 @router.get("/{job_id}", response_model=IngestionStatus)
 async def ingestion_status(job_id: str, request: Request) -> IngestionStatus:
     container = get_container(request)
-    row = container.database.fetch_one(
-        "SELECT id, lightrag_track_id, status FROM ingestion_jobs WHERE id = ?", (job_id,)
+    row = await container.database.fetch_one(
+        "SELECT id, lightrag_track_id, status, remote_state FROM ingestion_jobs WHERE id = :job_id",
+        {"job_id": job_id},
     )
     if not row:
         raise HTTPException(status_code=404, detail="Ingestion job not found")
     remote: dict[str, object] | None = None
     track_id = row["lightrag_track_id"]
-    local_status = str(row["status"])
-    if track_id:
+    local_status = str(row["remote_state"] or row["status"])
+    query_error: str | None = None
+    processed: int | None = None
+    failed: int | None = None
+    total: int | None = None
+    aggregate = local_status
+    if not track_id:
+        aggregate = "unknown" if local_status in {"unknown", "submitting"} else local_status
+    else:
         try:
             remote = await container.lightrag.track_status(str(track_id))
             summary = remote.get("status_summary", {})
-            total = remote.get("total_count", 0)
-            if isinstance(summary, dict) and isinstance(total, int) and total > 0:
+            total_raw = remote.get("total_count", 0)
+            if isinstance(summary, dict):
                 processed = _status_count(summary, "processed")
                 failed = _status_count(summary, "failed")
-                if processed == total:
-                    local_status = "completed"
-                elif failed == total:
-                    local_status = "failed"
-                else:
-                    local_status = "processing"
-                container.database.execute(
-                    "UPDATE ingestion_jobs SET status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (local_status, job_id),
+                pending = _status_count(summary, "pending") + _status_count(summary, "processing")
+                aggregate = aggregate_ingestion_status(
+                    total=total_raw,
+                    processed=processed,
+                    failed=failed,
+                    pending=pending,
+                    remote_available=True,
+                )
+                total = total_raw if isinstance(total_raw, int) else None
+                local_status = aggregate
+                await container.database.execute(
+                    """
+                    UPDATE ingestion_jobs
+                    SET status=:status, remote_state=:status, updated_at=now()
+                    WHERE id=:job_id
+                    """,
+                    {"status": local_status, "job_id": job_id},
                 )
         except Exception:
             remote = {"status": "unavailable"}
+            query_error = "REMOTE_STATUS_UNAVAILABLE"
+            aggregate = aggregate_ingestion_status(
+                total=0, processed=0, failed=0, remote_available=False
+            )
     return IngestionStatus(
         job_id=str(row["id"]),
         track_id=str(track_id) if track_id else None,
         local_status=local_status,
+        aggregate_status=aggregate,
+        failed_count=failed,
+        processed_count=processed,
+        total_count=total,
+        query_error=query_error,
         lightrag_status=remote,
     )

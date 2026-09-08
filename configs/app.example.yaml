@@ -1,9 +1,12 @@
 app_name: Cloud Native LightRAG Diagnoser
 environment: production
-database_path: data/cloud_diag.sqlite3
+# PostgreSQL owns application data and LangGraph checkpoint tables. Credentials
+# are injected through CLOUD_DIAG_DATABASE_URL and CLOUD_DIAG_CHECKPOINT_DATABASE_URL.
+database_url: postgresql+psycopg://cloud_diag_app:change-this-cloud-diag-db-password@postgres:5432/cloud_diag
+checkpoint_database_url: postgresql://cloud_diag_app:change-this-cloud-diag-db-password@postgres:5432/cloud_diag?options=-csearch_path%3Dagentic
 terminology_path: configs/terminology.yaml
 cors_origins:
-  - http://localhost:8080
+  - http://localhost:9090
 redact_incident_inputs: true
 persist_incident_inputs: false
 
@@ -15,6 +18,9 @@ lightrag:
   default_mode: mix
   candidate_limit: 30
   require_cloud_native_extension: true
+  kg_extractor: spacy_rules
+  description_reducer: deterministic
+  generation_enabled: false
 
 # API keys are resolved at runtime and must not be written into this file.
 # Reorder targets to change the primary/fallback policy.
@@ -41,20 +47,27 @@ model_gateway:
       targets:
         - provider: relay
           model: gpt-5.6-sol
-          max_output_tokens: 2400
           reasoning_effort: low
         - provider: relay
           model: gpt-5.6-terra
-          max_output_tokens: 2400
           reasoning_effort: low
         - provider: relay
           model: gpt-5.6-luna
-          max_output_tokens: 2400
           reasoning_effort: low
         - provider: deepseek
           model: deepseek-v4-flash
-          max_output_tokens: 2400
     rewrite:
+      targets:
+        - provider: relay
+          model: gpt-5.6-luna
+          max_output_tokens: 800
+          reasoning_effort: none
+        - provider: deepseek
+          model: deepseek-v4-flash
+          max_output_tokens: 800
+    # HyDE is an application-side, ephemeral vector-query expansion. It does
+    # not enable LightRAG generation and its output is never persisted.
+    hyde:
       targets:
         - provider: relay
           model: gpt-5.6-luna
@@ -89,17 +102,11 @@ model_gateway:
           model: gpt-5.6-terra
           max_output_tokens: 2400
           temperature: 0
-# Deprecated 0.2.x compatibility block; ignored when model_gateway has targets.
-llm:
-  base_url: null
-  model: ""
-  timeout_seconds: 30
-  max_output_tokens: 1800
-
 reranker:
   base_url: null
-  model: BAAI/bge-reranker-v2-m3
-  timeout_seconds: 3
+  adapter: ollama
+  model: hans-tech/bge-reranker-v2-m3
+  timeout_seconds: 5
   top_n: 12
 
 planner:
@@ -113,16 +120,17 @@ planner:
   deep_timeout_ms: null
   deep_retrieval_tokens: 12000
   deep_agent_calls: 3
-  generation_input_tokens: 16000
+  generation_input_tokens: 24000
+  fast_mqe_variants: 3
+  deep_mqe_variants: 4
   max_variants_per_rewrite: 3
 
 agentic_rag:
-  checkpoint_path: data/langgraph_checkpoints.sqlite3
-  graph_version: deep-v1
+  graph_version: deep-v3
   max_retrieval_rounds: 3
   max_control_calls: 3
   max_answer_repairs: 1
-  max_parallel_branches: 6
+  max_parallel_branches: 9
   recursion_limit: 32
   completed_checkpoint_ttl_hours: 24
   interrupted_checkpoint_ttl_hours: 168
@@ -131,9 +139,12 @@ agentic_rag:
 retrieval:
   bm25_limit: 30
   fused_limit: 40
-  evidence_limit: 12
+  fast_evidence_limit: 6
+  deep_evidence_limit: 8
   rrf_k: 60
   bm25_weight: 1.0
   lightrag_weight: 1.2
+  hyde_weight: 0.6
+  hyde_timeout_ms: 3000
+  hyde_max_chars: 1800
   alignment_weight: 0.4
-  entity_graph_weight: 0.7

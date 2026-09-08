@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import yaml
@@ -16,8 +17,12 @@ class EventsNormalizer(BaseNormalizer):
     ) -> list[NormalizedSection]:
         try:
             documents = list(yaml.safe_load_all(document.content))
-        except yaml.YAMLError as exc:
-            raise ValueError("Events input is not valid YAML") from exc
+        except yaml.YAMLError:
+            documents = []
+        if not _contains_event_object(documents):
+            documents = _parse_describe_events(document.content)
+        if not documents:
+            raise ValueError("Events input is not valid YAML or kubectl describe output")
         items: list[Any] = []
         for parsed in documents:
             if parsed is None:
@@ -70,3 +75,39 @@ class EventsNormalizer(BaseNormalizer):
         if not sections:
             raise ValueError("Events input did not contain a valid event")
         return sections
+
+
+def _contains_event_object(documents: list[Any]) -> bool:
+    for item in documents:
+        if isinstance(item, list) and _contains_event_object(item):
+            return True
+        if isinstance(item, dict) and (
+            isinstance(item.get("items"), list)
+            or "reason" in item
+            or "involvedObject" in item
+            or "regarding" in item
+        ):
+            return True
+    return False
+
+
+def _parse_describe_events(content: str) -> list[dict[str, Any]]:
+    """Parse the whitespace table printed by ``kubectl describe``."""
+    parsed: list[dict[str, Any]] = []
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("Type ") or set(stripped) <= {"-", " "}:
+            continue
+        match = re.match(r"^(Normal|Warning)\s+(\S+)\s+(.+)$", stripped)
+        if not match:
+            continue
+        event_type, reason, message = match.groups()
+        parsed.append(
+            {
+                "type": event_type,
+                "reason": reason,
+                "message": message,
+                "involvedObject": {"name": "unknown"},
+            }
+        )
+    return parsed

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cloud-native-kg-rules"
+version = "0.1.0"
+description = "Deterministic spaCy and Kubernetes knowledge-graph rules for LightRAG"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+  "spacy>=3.8,<3.9",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

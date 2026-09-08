@@ -11,7 +11,7 @@ _CJK_RUN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
 
 
 class MixedTokenizer:
-    """FTS5 tokenizer input: code-aware ASCII terms plus deterministic CJK bigrams."""
+    """PostgreSQL BM25 input: code-aware ASCII terms and deterministic CJK bigrams."""
 
     def tokens(self, text: str) -> list[str]:
         result = [match.group(0).lower() for match in _ASCII_TOKEN.finditer(text)]
@@ -23,7 +23,7 @@ class MixedTokenizer:
                 result.extend(value[index : index + 2] for index in range(len(value) - 1))
         return _stable_unique(result)
 
-    def to_fts(self, text: str) -> str:
+    def normalize_for_search(self, text: str) -> str:
         return " ".join(self.tokens(text))
 
 
@@ -76,4 +76,3 @@ def contains_cjk(text: str) -> bool:
 
 def _stable_unique(values: list[str]) -> list[str]:
     return list(dict.fromkeys(value for value in values if value))
-

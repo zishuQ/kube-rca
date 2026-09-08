@@ -157,6 +157,26 @@ def test_events_normalizer_accepts_multiple_yaml_documents() -> None:
     ]
 
 
+def test_events_normalizer_accepts_kubectl_describe_table() -> None:
+    events = DocumentInput(
+        path="events.yaml",
+        kind="events",
+        content=(
+            "Type    Reason     Age   From     Message\n"
+            "Warning Unhealthy  2m    kubelet  Readiness probe failed: HTTP 503\n"
+            "Warning BackOff    1m    kubelet  Back-off restarting failed container\n"
+        ),
+    )
+
+    sections = default_registry().for_kind("events").normalize(events, context())
+
+    assert [section.metadata["reason"] for section in sections] == [
+        "Unhealthy",
+        "BackOff",
+    ]
+    assert "Readiness probe failed" in sections[0].content
+
+
 def test_log_windows_preserve_protected_terms() -> None:
     document = DocumentInput(
         path="pod.log",

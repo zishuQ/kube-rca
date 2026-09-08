@@ -1,2 +1,1 @@
-"""Vertical retrieval, citation and RAGAS evaluation."""
-
+"""Vertical retrieval, citation, and diagnostic scenario evaluation."""

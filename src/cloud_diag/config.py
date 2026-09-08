@@ -7,7 +7,7 @@ from typing import Any, Literal, Self
 from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from cloud_diag.bootstrap import load_env
 
@@ -20,28 +20,13 @@ class LightRAGSettings(BaseModel):
     default_mode: Literal["local", "global", "hybrid", "naive", "mix"] = "mix"
     candidate_limit: int = Field(default=30, ge=1, le=100)
     require_cloud_native_extension: bool = True
-    # The LightRAG server can intentionally build only chunk vectors.  The
-    # API needs this bit as well so retrieval does not invoke keyword/entity
-    # LLMs against an index that has no knowledge graph.
-    vector_only_ingestion: bool = False
-
-
-class LLMSettings(BaseModel):
-    """Legacy single-provider configuration kept for 0.2.x compatibility."""
-
-    base_url: str | None = None
-    api_key: SecretStr | None = None
-    model: str = ""
-    timeout_seconds: float | None = Field(default=30.0, gt=0, le=180)
-    max_output_tokens: int = Field(default=1800, ge=128, le=8192)
-
-    @property
-    def enabled(self) -> bool:
-        return bool(self.base_url and self.model)
+    kg_extractor: str = "spacy_rules"
+    description_reducer: str = "deterministic"
+    generation_enabled: bool = False
 
 
 ProviderAdapter = Literal["openai_responses", "openai_compatible"]
-ModelRole = Literal["answer", "rewrite", "planner", "grader", "summary"]
+ModelRole = Literal["answer", "rewrite", "hyde", "planner", "grader", "summary"]
 ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh", "max"]
 
 
@@ -88,7 +73,9 @@ class ProviderSettings(BaseModel):
 class ModelTarget(BaseModel):
     provider: str = Field(min_length=1, max_length=64)
     model: str = Field(min_length=1, max_length=200)
-    max_output_tokens: int = Field(default=1800, ge=128, le=32_768)
+    # None deliberately leaves response length to the configured model service.
+    # Diagnosis answers must not be truncated by an application-side cap.
+    max_output_tokens: int | None = Field(default=None, ge=128, le=32_768)
     temperature: float | None = Field(default=None, ge=0, le=2)
     reasoning_effort: ReasoningEffort | None = None
 
@@ -142,8 +129,9 @@ class ModelGatewaySettings(BaseModel):
 class RerankerSettings(BaseModel):
     base_url: str | None = None
     api_key: SecretStr | None = None
-    model: str = "BAAI/bge-reranker-v2-m3"
-    timeout_seconds: float = Field(default=3.0, gt=0, le=30)
+    adapter: Literal["ollama", "compat"] = "ollama"
+    model: str = "hans-tech/bge-reranker-v2-m3"
+    timeout_seconds: float = Field(default=5.0, gt=0, le=30)
     top_n: int = Field(default=12, ge=1, le=50)
 
     @property
@@ -161,17 +149,18 @@ class PlannerSettings(BaseModel):
     deep_timeout_ms: int | None = Field(default=30000, ge=2000, le=30000)
     deep_retrieval_tokens: int = Field(default=12000, ge=2000, le=24000)
     deep_agent_calls: int = Field(default=3, ge=0, le=4)
-    generation_input_tokens: int = Field(default=16000, ge=2000, le=32000)
+    generation_input_tokens: int = Field(default=24000, ge=2000, le=32000)
+    fast_mqe_variants: int = Field(default=3, ge=3, le=3)
+    deep_mqe_variants: int = Field(default=4, ge=4, le=4)
     max_variants_per_rewrite: int = Field(default=3, ge=2, le=4)
 
 
 class AgenticRAGSettings(BaseModel):
-    checkpoint_path: Path | None = None
-    graph_version: str = Field(default="deep-v1", pattern=r"^[a-z0-9-]{1,32}$")
+    graph_version: str = Field(default="deep-v3", pattern=r"^[a-z0-9-]{1,32}$")
     max_retrieval_rounds: int = Field(default=3, ge=1, le=6)
     max_control_calls: int = Field(default=3, ge=0, le=8)
     max_answer_repairs: int = Field(default=1, ge=0, le=2)
-    max_parallel_branches: int = Field(default=6, ge=1, le=12)
+    max_parallel_branches: int = Field(default=9, ge=1, le=12)
     recursion_limit: int = Field(default=32, ge=8, le=100)
     sufficient_coverage: float = Field(default=0.8, ge=0, le=1)
     insufficient_coverage: float = Field(default=0.5, ge=0, le=1)
@@ -186,25 +175,35 @@ class AgenticRAGSettings(BaseModel):
 class RetrievalSettings(BaseModel):
     bm25_limit: int = Field(default=30, ge=1, le=100)
     fused_limit: int = Field(default=40, ge=5, le=100)
-    evidence_limit: int = Field(default=12, ge=1, le=30)
+    fast_evidence_limit: int = Field(default=6, ge=1, le=30)
+    deep_evidence_limit: int = Field(default=8, ge=1, le=30)
     rrf_k: int = Field(default=60, ge=1, le=200)
     bm25_weight: float = Field(default=1.0, gt=0, le=5)
     lightrag_weight: float = Field(default=1.2, gt=0, le=5)
+    hyde_weight: float = Field(default=0.6, gt=0, le=5)
+    hyde_timeout_ms: int = Field(default=3000, ge=100, le=10000)
+    hyde_max_chars: int = Field(default=1800, ge=200, le=4000)
     alignment_weight: float = Field(default=0.4, ge=0, le=2)
-    entity_graph_weight: float = Field(default=0.7, ge=0, le=2)
 
 
 class AppSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     app_name: str = "Cloud Native LightRAG Diagnoser"
     environment: str = "development"
-    database_path: Path = Path("data/cloud_diag.sqlite3")
+    database_url: str = (
+        "postgresql+psycopg://cloud_diag_app:cloud_diag_dev_password@postgres:5432/cloud_diag"
+    )
+    checkpoint_database_url: str = (
+        "postgresql://cloud_diag_app:cloud_diag_dev_password@postgres:5432/cloud_diag"
+        "?options=-csearch_path%3Dagentic"
+    )
     terminology_path: Path = Path("configs/terminology.yaml")
     api_key: SecretStr | None = None
     cors_origins: list[str] = ["http://localhost:5173", "http://localhost:8080"]
     redact_incident_inputs: bool = True
     persist_incident_inputs: bool = False
     lightrag: LightRAGSettings = LightRAGSettings()
-    llm: LLMSettings = LLMSettings()
     model_gateway: ModelGatewaySettings = ModelGatewaySettings()
     reranker: RerankerSettings = RerankerSettings()
     planner: PlannerSettings = PlannerSettings()
@@ -216,6 +215,14 @@ class AppSettings(BaseModel):
     def reject_wildcard_cors(cls, value: list[str]) -> list[str]:
         if "*" in value:
             raise ValueError("Wildcard CORS is not allowed")
+        return value
+
+    @field_validator("database_url", "checkpoint_database_url")
+    @classmethod
+    def validate_postgres_url(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"postgresql", "postgresql+psycopg"} or not parsed.netloc:
+            raise ValueError("Database URLs must use PostgreSQL")
         return value
 
     @classmethod
@@ -236,13 +243,15 @@ class AppSettings(BaseModel):
 
         overrides: dict[str, Any] = {}
         env_map = {
-            "CLOUD_DIAG_DATABASE": ("database_path",),
-            "CLOUD_DIAG_CHECKPOINT_DATABASE": ("agentic_rag", "checkpoint_path"),
+            "CLOUD_DIAG_DATABASE_URL": ("database_url",),
+            "CLOUD_DIAG_CHECKPOINT_DATABASE_URL": ("checkpoint_database_url",),
             "CLOUD_DIAG_API_KEY": ("api_key",),
             "LIGHTRAG_BASE_URL": ("lightrag", "base_url"),
             "LIGHTRAG_API_KEY": ("lightrag", "api_key"),
             "LIGHTRAG_REQUIRE_EXTENSION": ("lightrag", "require_cloud_native_extension"),
-            "LIGHTRAG_SKIP_KG": ("lightrag", "vector_only_ingestion"),
+            "LIGHTRAG_KG_EXTRACTOR": ("lightrag", "kg_extractor"),
+            "LIGHTRAG_DESCRIPTION_REDUCER": ("lightrag", "description_reducer"),
+            "LIGHTRAG_GENERATION_ENABLED": ("lightrag", "generation_enabled"),
             "OPENAI_BASE_URL": ("model_gateway", "providers", "relay", "base_url"),
             "DEEPSEEK_BASE_URL": (
                 "model_gateway",
@@ -250,11 +259,9 @@ class AppSettings(BaseModel):
                 "deepseek",
                 "base_url",
             ),
-            "LLM_BASE_URL": ("llm", "base_url"),
-            "LLM_API_KEY": ("llm", "api_key"),
-            "LLM_MODEL": ("llm", "model"),
             "RERANK_BASE_URL": ("reranker", "base_url"),
             "RERANK_API_KEY": ("reranker", "api_key"),
+            "RERANK_ADAPTER": ("reranker", "adapter"),
             "RERANK_MODEL": ("reranker", "model"),
         }
         for env_name, key_path in env_map.items():

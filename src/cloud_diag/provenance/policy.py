@@ -14,7 +14,8 @@ class OfficialSourceRule:
 
 DEFAULT_OFFICIAL_SOURCE_RULES: dict[str, OfficialSourceRule] = {
     "kubernetes": OfficialSourceRule(
-        canonical_hosts=("kubernetes.io",),
+        # The corpus includes the repository LICENSE alongside docs/examples.
+        canonical_hosts=("kubernetes.io", "github.com"),
         repository_prefixes=("https://github.com/kubernetes/",),
     ),
     "helm": OfficialSourceRule(

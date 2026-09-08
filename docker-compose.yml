@@ -1,6 +1,83 @@
 name: cloud-native-lightrag
 
 services:
+  postgres:
+    # PostgreSQL 18 with pg_search and pgvector supplied by ParadeDB.
+    image: paradedb/paradedb:0.21.7@sha256:e9b26fda2f0cb14f9f0aaef4148abbcd3c058346d99951fb7a328cf2340ecc9b
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: postgres
+      CLOUD_DIAG_DB_PASSWORD: ${CLOUD_DIAG_DB_PASSWORD:?set CLOUD_DIAG_DB_PASSWORD}
+      LIGHTRAG_DB_PASSWORD: ${LIGHTRAG_DB_PASSWORD:?set LIGHTRAG_DB_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    expose:
+      - "5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready --username=$$POSTGRES_USER --dbname=$$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 10s
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.15.4@sha256:6ac4807063bbecddca0250bfbcff52acf18c22263b904d12919349e6d0a408f1
+    volumes:
+      - qdrant-data:/qdrant/storage
+    expose:
+      - "6333"
+      - "6334"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -ec 'exec 3<>/dev/tcp/127.0.0.1/6333; printf \"GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3; grep -q \"200\" <&3'"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 5s
+    restart: unless-stopped
+
+  neo4j:
+    image: neo4j:5.26.16-community@sha256:b563844b53aaac70d65f9765f7806a71e5a26928a89d3206c4fd6c6dfe3701ae
+    environment:
+      NEO4J_AUTH: "neo4j/${NEO4J_PASSWORD:?set NEO4J_PASSWORD}"
+      NEO4J_dbms_default__database: neo4j
+    volumes:
+      - neo4j-data:/data
+      - neo4j-logs:/logs
+    expose:
+      - "7474"
+      - "7687"
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -a bolt://localhost:7687 -u neo4j -p \"$${NEO4J_AUTH#*/}\" \"RETURN 1\" >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 24
+      start_period: 20s
+    restart: unless-stopped
+
+  embedding-bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "/app/scripts/ollama_embedding_bridge.py"]
+    environment:
+      OLLAMA_BRIDGE_HOST: 172.17.0.1
+      # 11435 is commonly occupied by an existing local forwarder. Keep this
+      # Compose-owned bridge separate so it remains restartable with the stack.
+      OLLAMA_BRIDGE_PORT: "11436"
+      OLLAMA_UPSTREAM_HOST: 127.0.0.1
+      OLLAMA_UPSTREAM_PORT: "11434"
+    network_mode: host
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://172.17.0.1:11436/api/tags', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 5s
+    restart: unless-stopped
+
   lightrag:
     build:
       context: .
@@ -10,91 +87,95 @@ services:
         LIGHTRAG_COMMIT: "22ea2d0cbfa2b7002aa118bd0bf1780a69d489bc"
         LIGHTRAG_VENDOR_SHA256: "3f857e80eb6afa800152dff23d8bd373cebe03e173b75c07a4aab23d4b93d845"
         LIGHTRAG_PATCH_SHA256: "e7ce6966bd92ec3f2ae45fe5159e4a46ddb6ed0602862374b4a4498ece86d948"
-        LIGHTRAG_OLLAMA_PATCH_SHA256: "838b73c0e8b148862e42e436e670241f84c59c9e843178dd0aa89c4ac2685ce4"
-    # Keep the Compose network as the portable default so the API can resolve
-    # the lightrag service by name. WSL2 users running the Windows Ollama app
-    # can set LIGHTRAG_NETWORK_MODE=host so 127.0.0.1 reaches its forwarder.
-    network_mode: ${LIGHTRAG_NETWORK_MODE:-cloud-native-lightrag_default}
+        LIGHTRAG_KG_STRATEGY_PATCH_SHA256: "53a3b40c56569dd642dd463eafaa5c50643775b5089d1582c59bd6877a67256d"
+        LIGHTRAG_RUNTIME_PRUNER_SHA256: "a7a925c04dc8e5c5716ad9999eb370f3f9bb3c93035cdab13b983be239086d31"
     environment:
       HOST: 0.0.0.0
       PORT: 9621
       WORKING_DIR: /app/data/rag_storage
       INPUT_DIR: /app/data/inputs
+      WORKSPACE: cloud-native
       LIGHTRAG_API_KEY: ${LIGHTRAG_API_KEY:?set LIGHTRAG_API_KEY}
-      # Do not inherit LightRAG's /api/* guest whitelist: those Ollama-compatible
-      # routes can read the knowledge base and invoke the configured LLM.
+      # Do not expose LightRAG's OpenAI/Ollama-compatible generation routes.
       WHITELIST_PATHS: ${LIGHTRAG_WHITELIST_PATHS:-/health}
-      LLM_BINDING: ${LIGHTRAG_LLM_BINDING:-ollama}
-      LLM_MODEL: ${LIGHTRAG_LLM_MODEL:-qwen3.5:4b}
-      LLM_BINDING_HOST: ${LIGHTRAG_LLM_BASE_URL:-http://host.docker.internal:11434}
-      LLM_BINDING_API_KEY: ${LIGHTRAG_LLM_API_KEY:-}
-      # Current build phase: create chunk embeddings only. Set false for a
-      # later KG-enabled rebuild after the Ark summary step is ready.
-      LIGHTRAG_SKIP_KG: ${LIGHTRAG_SKIP_KG:-true}
+      LIGHTRAG_KG_EXTRACTOR: ${LIGHTRAG_KG_EXTRACTOR:-spacy_rules}
+      LIGHTRAG_DESCRIPTION_REDUCER: ${LIGHTRAG_DESCRIPTION_REDUCER:-deterministic}
+      LIGHTRAG_GENERATION_ENABLED: ${LIGHTRAG_GENERATION_ENABLED:-false}
       EMBEDDING_BINDING: ${LIGHTRAG_EMBEDDING_BINDING:-ollama}
       EMBEDDING_MODEL: ${LIGHTRAG_EMBEDDING_MODEL:-qwen3-embedding:0.6b}
-      EMBEDDING_BINDING_HOST: ${LIGHTRAG_EMBEDDING_BASE_URL:-http://host.docker.internal:11434}
+      # Docker reaches the Windows Ollama embedding-only endpoint through the
+      # host gateway. This must not inherit a host-only localhost value from
+      # a developer's .env file.
+      EMBEDDING_BINDING_HOST: http://host.docker.internal:11436
       EMBEDDING_BINDING_API_KEY: ${LIGHTRAG_EMBEDDING_API_KEY:-}
       EMBEDDING_DIM: ${LIGHTRAG_EMBEDDING_DIM:-1024}
-      OLLAMA_LLM_THINK: ${OLLAMA_LLM_THINK:-false}
-      ENTITY_EXTRACTION_USE_JSON: ${ENTITY_EXTRACTION_USE_JSON:-true}
-      MAX_GLEANING: ${MAX_GLEANING:-0}
-      # Avoid an extra extraction-model call for small description merges.
-      # Short descriptions are concatenated and remain traceable to chunks.
-      FORCE_LLM_SUMMARY_ON_MERGE: ${FORCE_LLM_SUMMARY_ON_MERGE:-64}
-      MAX_ASYNC_LLM: ${MAX_ASYNC_LLM:-1}
       EMBEDDING_FUNC_MAX_ASYNC: ${EMBEDDING_FUNC_MAX_ASYNC:-1}
       EMBEDDING_BATCH_NUM: ${EMBEDDING_BATCH_NUM:-4}
-      EXTRACT_LLM_MODEL: ${EXTRACT_LLM_MODEL:-qwen3.5:0.8b}
-      EXTRACT_OLLAMA_LLM_THINK: ${EXTRACT_OLLAMA_LLM_THINK:-false}
-      # Test concurrency only for the small extraction model; query stays at the
-      # explicit limit of one so the 4B answer model is not duplicated.
-      EXTRACT_MAX_ASYNC_LLM: ${EXTRACT_MAX_ASYNC_LLM:-2}
-      KEYWORD_LLM_MODEL: ${KEYWORD_LLM_MODEL:-qwen3.5:4b}
-      KEYWORD_OLLAMA_LLM_THINK: ${KEYWORD_OLLAMA_LLM_THINK:-false}
-      KEYWORD_MAX_ASYNC_LLM: ${KEYWORD_MAX_ASYNC_LLM:-1}
-      QUERY_LLM_MODEL: ${QUERY_LLM_MODEL:-qwen3.5:4b}
-      QUERY_OLLAMA_LLM_THINK: ${QUERY_OLLAMA_LLM_THINK:-false}
-      QUERY_MAX_ASYNC_LLM: ${QUERY_MAX_ASYNC_LLM:-1}
-      VLM_MAX_ASYNC_LLM: ${VLM_MAX_ASYNC_LLM:-1}
-      LIGHTRAG_KV_STORAGE: ${LIGHTRAG_KV_STORAGE:-JsonKVStorage}
-      LIGHTRAG_DOC_STATUS_STORAGE: ${LIGHTRAG_DOC_STATUS_STORAGE:-JsonDocStatusStorage}
-      # Faiss stores vectors in binary .index files and keeps only searchable
-      # metadata in JSON. Set LIGHTRAG_VECTOR_STORAGE=NanoVectorDBStorage to
-      # use the legacy single-JSON backend explicitly.
-      LIGHTRAG_VECTOR_STORAGE: ${LIGHTRAG_VECTOR_STORAGE:-FaissVectorDBStorage}
-      LIGHTRAG_GRAPH_STORAGE: ${LIGHTRAG_GRAPH_STORAGE:-NetworkXStorage}
-      POSTGRES_HOST: ${POSTGRES_HOST:-}
-      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
-      POSTGRES_DATABASE: ${POSTGRES_DATABASE:-rag}
-      POSTGRES_USER: ${POSTGRES_USER:-}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
-      QDRANT_URL: ${QDRANT_URL:-}
-      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
-      NEO4J_URI: ${NEO4J_URI:-}
-      NEO4J_USERNAME: ${NEO4J_USERNAME:-}
-      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-}
-      NEO4J_DATABASE: ${NEO4J_DATABASE:-neo4j}
-      MILVUS_URI: ${MILVUS_URI:-}
-      MILVUS_DB_NAME: ${MILVUS_DB_NAME:-lightrag}
-      # LightRAG requires the literal "null" when no reranker is configured.
-      # An empty value is parsed as an unsupported provider and aborts startup.
-      RERANK_BINDING: ${LIGHTRAG_RERANK_BINDING:-null}
-      RERANK_MODEL: ${RERANK_MODEL:-BAAI/bge-reranker-v2-m3}
-      RERANK_BINDING_HOST: ${RERANK_BASE_URL:-}
-      RERANK_BINDING_API_KEY: ${RERANK_API_KEY:-}
+      LIGHTRAG_KV_STORAGE: PGKVStorage
+      LIGHTRAG_DOC_STATUS_STORAGE: PGDocStatusStorage
+      LIGHTRAG_VECTOR_STORAGE: QdrantVectorDBStorage
+      LIGHTRAG_GRAPH_STORAGE: Neo4JStorage
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DATABASE: lightrag
+      POSTGRES_USER: lightrag_app
+      POSTGRES_PASSWORD: ${LIGHTRAG_DB_PASSWORD:?set LIGHTRAG_DB_PASSWORD}
+      POSTGRES_WORKSPACE: cloud-native
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_WORKSPACE: cloud-native
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USERNAME: neo4j
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?set NEO4J_PASSWORD}
+      NEO4J_DATABASE: neo4j
+      NEO4J_WORKSPACE: cloud-native
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - lightrag-data:/app/data
+      # This volume is only for durable source uploads and parser artifacts.
+      # PostgreSQL, Qdrant, and Neo4j own all indexed data.
+      - lightrag-runtime:/app/data
     expose:
       - "9621"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      embedding-bridge:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, urllib.request as u; r=u.Request('http://127.0.0.1:9621/cloud-native/v1/ready', headers={'X-API-Key': os.environ['LIGHTRAG_API_KEY']}); u.urlopen(r, timeout=2)"]
+      # Liveness permits the one-shot corpus importer to construct the initial
+      # graph. /cloud-native/v1/ready remains fail-closed on graph statistics.
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9621/health', timeout=2)"]
       interval: 10s
       timeout: 3s
-      retries: 12
+      retries: 18
+      start_period: 20s
     restart: unless-stopped
+
+  importer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - python
+      - /app/scripts/import_official_corpus.py
+      - --database-url
+      - postgresql+psycopg://cloud_diag_app:${CLOUD_DIAG_DB_PASSWORD:?set CLOUD_DIAG_DB_PASSWORD}@postgres:5432/cloud_diag
+      - --lightrag-url
+      - http://lightrag:9621
+      - --wait
+    environment:
+      LIGHTRAG_API_KEY: ${LIGHTRAG_API_KEY:?set LIGHTRAG_API_KEY}
+      CLOUD_DIAG_DATABASE_URL: postgresql+psycopg://cloud_diag_app:${CLOUD_DIAG_DB_PASSWORD:?set CLOUD_DIAG_DB_PASSWORD}@postgres:5432/cloud_diag
+    depends_on:
+      postgres:
+        condition: service_healthy
+      lightrag:
+        condition: service_healthy
+    restart: "no"
 
   api:
     build:
@@ -102,33 +183,42 @@ services:
       dockerfile: Dockerfile
     environment:
       CLOUD_DIAG_CONFIG: /app/configs/app.example.yaml
-      CLOUD_DIAG_DATABASE: /app/data/cloud_diag.sqlite3
-      CLOUD_DIAG_CHECKPOINT_DATABASE: /app/data/langgraph_checkpoints.sqlite3
+      CLOUD_DIAG_DATABASE_URL: postgresql+psycopg://cloud_diag_app:${CLOUD_DIAG_DB_PASSWORD:?set CLOUD_DIAG_DB_PASSWORD}@postgres:5432/cloud_diag
+      CLOUD_DIAG_CHECKPOINT_DATABASE_URL: postgresql://cloud_diag_app:${CLOUD_DIAG_DB_PASSWORD:?set CLOUD_DIAG_DB_PASSWORD}@postgres:5432/cloud_diag?options=-csearch_path%3Dagentic
       LANGGRAPH_STRICT_MSGPACK: "true"
       CLOUD_DIAG_API_KEY: ${CLOUD_DIAG_API_KEY:?set CLOUD_DIAG_API_KEY}
-      LIGHTRAG_BASE_URL: ${LIGHTRAG_BASE_URL:-http://lightrag:9621}
+      # API and LightRAG share the Compose bridge network. Keep this internal
+      # endpoint stable even when a developer's .env contains an old host URL.
+      LIGHTRAG_BASE_URL: http://lightrag:9621
       LIGHTRAG_API_KEY: ${LIGHTRAG_API_KEY:?set LIGHTRAG_API_KEY}
       LIGHTRAG_REQUIRE_EXTENSION: "true"
-      LIGHTRAG_SKIP_KG: ${LIGHTRAG_SKIP_KG:-true}
+      LIGHTRAG_KG_EXTRACTOR: ${LIGHTRAG_KG_EXTRACTOR:-spacy_rules}
+      LIGHTRAG_DESCRIPTION_REDUCER: ${LIGHTRAG_DESCRIPTION_REDUCER:-deterministic}
+      LIGHTRAG_GENERATION_ENABLED: ${LIGHTRAG_GENERATION_ENABLED:-false}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      # Reranking is intentionally disabled until the local Ollama build
+      # exposes a supported classifier endpoint. RRF remains the final order.
       RERANK_BASE_URL: ${RERANK_BASE_URL:-}
       RERANK_API_KEY: ${RERANK_API_KEY:-}
-      RERANK_MODEL: ${RERANK_MODEL:-BAAI/bge-reranker-v2-m3}
-    # Required when LIGHTRAG runs with host networking (for example WSL2).
-    # Keep this explicit so Linux Docker does not resolve the Desktop-only
-    # host.docker.internal DNS address by accident.
+      RERANK_ADAPTER: ${RERANK_ADAPTER:-ollama}
+      RERANK_MODEL: ${RERANK_MODEL:-hans-tech/bge-reranker-v2-m3}
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    volumes:
-      - app-data:/app/data
     expose:
       - "8000"
     depends_on:
+      postgres:
+        condition: service_healthy
       lightrag:
         condition: service_healthy
+      importer:
+        # The corpus import can take a long time on a cold index. Serve
+        # completed documents while it continues rather than keeping the UI
+        # unavailable until every background embedding has finished.
+        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import os, urllib.request as u; r=u.Request('http://127.0.0.1:8000/ready', headers={'X-API-Key': os.environ['CLOUD_DIAG_API_KEY']}); u.urlopen(r, timeout=2)"]
       interval: 10s
@@ -141,7 +231,7 @@ services:
       context: web
       dockerfile: Dockerfile
     ports:
-      - "8080:8080"
+      - "127.0.0.1:9091:8080"
     environment:
       # Nginx injects this only on the internal proxy hop. It is never bundled
       # into the browser JavaScript or returned by the API.
@@ -152,8 +242,8 @@ services:
     restart: unless-stopped
 
 volumes:
-  lightrag-data:
-    # Keep the interrupted/old KG index isolated. Override this name only
-    # when intentionally reusing a known-compatible LightRAG volume.
-    name: ${LIGHTRAG_DATA_VOLUME:-cloud-native-lightrag_vector-data}
-  app-data:
+  postgres-data:
+  qdrant-data:
+  neo4j-data:
+  neo4j-logs:
+  lightrag-runtime:

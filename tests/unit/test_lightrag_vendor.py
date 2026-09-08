@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 
-def test_vendored_source_and_patch_series_are_reproducible(tmp_path: Path) -> None:
+def test_vendored_source_and_full_patch_series_are_reproducible(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[2]
     lock = json.loads((root / "versions.lock.json").read_text(encoding="utf-8"))["lightrag"]
     source = root / lock["source_path"]
@@ -20,103 +20,102 @@ def test_vendored_source_and_patch_series_are_reproducible(tmp_path: Path) -> No
     )
     assert verified.stdout.strip() == lock["vendor_sha256"]
 
-    patch_path = root / lock["patches"][0]["path"]
-    patch_text = patch_path.read_text(encoding="utf-8")
-    assert "lightrag/api/extensions.py" in patch_text
-    assert "lightrag/api/lightrag_server.py" in patch_text
-    assert "lightrag/operate.py" not in patch_text
-    assert "lightrag/lightrag.py" not in patch_text
-    subprocess.run(
-        [
-            "patch",
-            "--dry-run",
-            "--batch",
-            "--fuzz=0",
-            "-d",
-            str(source),
-            "-p1",
-            "-i",
-            str(patch_path),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
     patched_source = tmp_path / "lightrag"
     shutil.copytree(source, patched_source)
-    subprocess.run(
-        [
-            "patch",
-            "--batch",
-            "--fuzz=0",
-            "-d",
-            str(patched_source),
-            "-p1",
-            "-i",
-            str(patch_path),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    for patch in lock["patches"]:
+        patch_path = root / patch["path"]
+        assert patch_path.is_file()
+        subprocess.run(
+            [
+                "patch",
+                "--dry-run",
+                "--batch",
+                "--fuzz=0",
+                "-d",
+                str(patched_source),
+                "-p1",
+                "-i",
+                str(patch_path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [
+                "patch",
+                "--batch",
+                "--fuzz=0",
+                "-d",
+                str(patched_source),
+                "-p1",
+                "-i",
+                str(patch_path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
     subprocess.run(
         [
             sys.executable,
-            "-m",
-            "py_compile",
-            str(patched_source / "lightrag/api/extensions.py"),
-            str(patched_source / "lightrag/api/lightrag_server.py"),
+            str(root / "scripts/prepare_lightrag_runtime.py"),
+            str(patched_source),
         ],
         check=True,
         capture_output=True,
         text=True,
     )
 
-    ollama_patch_path = root / lock["patches"][1]["path"]
-    ollama_patch_text = ollama_patch_path.read_text(encoding="utf-8")
-    assert "lightrag/llm/ollama.py" in ollama_patch_text
-    assert "lightrag/llm/binding_options.py" in ollama_patch_text
-    subprocess.run(
-        [
-            "patch",
-            "--dry-run",
-            "--batch",
-            "--fuzz=0",
-            "-d",
-            str(source),
-            "-p1",
-            "-i",
-            str(ollama_patch_path),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
+    for path in (
+        patched_source / "lightrag/api/extensions.py",
+        patched_source / "lightrag/api/lightrag_server.py",
+        patched_source / "lightrag/strategies.py",
+    ):
+        subprocess.run([sys.executable, "-m", "py_compile", str(path)], check=True)
+
+    neo4j_source = (patched_source / "lightrag/kg/neo4j_impl.py").read_text(
+        encoding="utf-8"
     )
-    subprocess.run(
-        [
-            "patch",
-            "--batch",
-            "--fuzz=0",
-            "-d",
-            str(patched_source),
-            "-p1",
-            "-i",
-            str(ollama_patch_path),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
+    assert "MATCH (a:`{workspace_label}`)-[r]->(b:`{workspace_label}`)" in neo4j_source
+
+    assert not any(
+        (patched_source / path).exists()
+        for path in (
+            "lightrag/kg/faiss_impl.py",
+            "lightrag/kg/json_doc_status_impl.py",
+            "lightrag/kg/json_kv_impl.py",
+            "lightrag/kg/nano_vector_db_impl.py",
+            "lightrag/kg/networkx_impl.py",
+            "lightrag/tools/migrate_llm_cache.py",
+            "lightrag/tools/prepare_qdrant_legacy_data.py",
+            "lightrag/tools/rebuild_vdb.py",
+        )
     )
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "py_compile",
-            str(patched_source / "lightrag/llm/binding_options.py"),
-            str(patched_source / "lightrag/llm/ollama.py"),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
+    assert (patched_source / "lightrag/tools/__init__.py").is_file()
+    source_conflict_repair = patched_source / "lightrag/tools/source_conflict_repair.py"
+    assert source_conflict_repair.is_file()
+    subprocess.run([sys.executable, "-m", "py_compile", str(source_conflict_repair)], check=True)
+    routes = (patched_source / "lightrag/api/routers/document_routes.py").read_text(
+        encoding="utf-8"
+    )
+    assert "import sqlite3" not in routes
+    assert '"/scan"' not in routes
+    storage_registry = (patched_source / "lightrag/kg/__init__.py").read_text(
+        encoding="utf-8"
+    )
+    assert "JsonKVStorage" not in storage_registry
+    assert "NetworkXStorage" not in storage_registry
+    assert "FaissVectorDBStorage" not in storage_registry
+    pyproject = (patched_source / "pyproject.toml").read_text(encoding="utf-8")
+    assert "faiss-cpu" not in pyproject
+    assert all(
+        storage in storage_registry
+        for storage in (
+            "PGKVStorage",
+            "PGDocStatusStorage",
+            "QdrantVectorDBStorage",
+            "Neo4JStorage",
+        )
     )

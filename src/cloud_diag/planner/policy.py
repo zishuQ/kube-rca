@@ -42,16 +42,22 @@ class PlannerPolicy:
                 reason_code="LOW_RECALL",
             )
         if has_graph_context and RetrievalAction.SEARCH_LIGHTRAG_LOCAL not in completed:
-            if RetrievalAction.FOLLOW_ENTITY_RELATIONS not in completed:
-                return PlanAction(
-                    action=RetrievalAction.FOLLOW_ENTITY_RELATIONS,
-                    variant_ids=variant_ids[:2],
-                    reason_code="ENTITY_FOLLOWUP",
-                )
             return PlanAction(
                 action=RetrievalAction.SEARCH_LIGHTRAG_LOCAL,
                 variant_ids=variant_ids[:2],
-                reason_code="ENTITY_FOLLOWUP",
+                reason_code="LOCAL_GRAPH_FOLLOWUP",
+            )
+        if has_graph_context and RetrievalAction.SEARCH_LIGHTRAG_GLOBAL not in completed:
+            return PlanAction(
+                action=RetrievalAction.SEARCH_LIGHTRAG_GLOBAL,
+                variant_ids=variant_ids[:2],
+                reason_code="GLOBAL_GRAPH_FOLLOWUP",
+            )
+        if has_graph_context and RetrievalAction.SEARCH_LIGHTRAG_HYBRID not in completed:
+            return PlanAction(
+                action=RetrievalAction.SEARCH_LIGHTRAG_HYBRID,
+                variant_ids=variant_ids[:2],
+                reason_code="HYBRID_GRAPH_FOLLOWUP",
             )
         if RetrievalAction.FOLLOW_ALIGNED_SECTION not in completed:
             return PlanAction(

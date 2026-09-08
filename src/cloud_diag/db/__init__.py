@@ -1,2 +1,1 @@
-"""SQLite persistence."""
-
+"""PostgreSQL persistence for application and agentic state."""

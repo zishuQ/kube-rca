@@ -23,7 +23,18 @@ def evaluate(dataset_path: Path, predictions_path: Path) -> dict[str, object]:
         for item in load_jsonl(predictions_path, EvaluationPrediction)
         if isinstance(item, EvaluationPrediction)
     ]
-    prediction_by_id = {item.id: item for item in predictions}
+    seen_ids: list[str] = []
+    duplicate_prediction_ids: list[str] = []
+    prediction_by_id: dict[str, EvaluationPrediction] = {}
+    for item in predictions:
+        if item.id in prediction_by_id:
+            duplicate_prediction_ids.append(item.id)
+            continue
+        prediction_by_id[item.id] = item
+        seen_ids.append(item.id)
+    case_ids = {case.id for case in cases}
+    missing_ids = sorted(case_ids - set(prediction_by_id))
+    unknown_ids = sorted(set(prediction_by_id) - case_ids)
     retrieval_samples: list[tuple[set[str], list[str]]] = []
     citation_rows: list[dict[str, float]] = []
     terminology_scores: list[float] = []
@@ -46,7 +57,11 @@ def evaluate(dataset_path: Path, predictions_path: Path) -> dict[str, object]:
         "terminology_preservation": (
             sum(terminology_scores) / len(terminology_scores) if terminology_scores else 0.0
         ),
-        "missing_predictions": len(cases) - len(prediction_by_id),
+        "missing_predictions": len(missing_ids),
+        "missing_prediction_ids": missing_ids,
+        "unknown_prediction_ids": unknown_ids,
+        "duplicate_prediction_ids": duplicate_prediction_ids,
+        "metrics_version": "eval-runner-v2",
     }
 
 
@@ -55,8 +70,11 @@ def _average_rows(rows: list[dict[str, float]]) -> dict[str, float]:
         return {}
     keys = [
         "major_claim_coverage",
+        "grounded_major_claim_coverage",
         "citation_resolvability",
         "citation_correctness",
+        "speculation_rate",
+        "abstention_rate",
         "speculation_label_precision",
     ]
     return {key: sum(row[key] for row in rows) / len(rows) for key in keys}

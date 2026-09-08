@@ -42,4 +42,19 @@ aliases:
     - Service endpoints readiness
   启动失败:
     - container startup failure
+  域名无法解析:
+    - DNS
+    - CoreDNS
+    - NXDOMAIN
+    - name resolution
+  DNS解析失败:
+    - DNS
+    - CoreDNS
+    - NXDOMAIN
+  无法解析:
+    - DNS
+    - name resolution
+  域名:
+    - DNS
+    - CoreDNS
 

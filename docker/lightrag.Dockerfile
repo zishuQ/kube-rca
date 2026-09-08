@@ -4,7 +4,8 @@ ARG LIGHTRAG_VERSION=1.5.5
 ARG LIGHTRAG_COMMIT=22ea2d0cbfa2b7002aa118bd0bf1780a69d489bc
 ARG LIGHTRAG_VENDOR_SHA256
 ARG LIGHTRAG_PATCH_SHA256
-ARG LIGHTRAG_OLLAMA_PATCH_SHA256
+ARG LIGHTRAG_KG_STRATEGY_PATCH_SHA256
+ARG LIGHTRAG_RUNTIME_PRUNER_SHA256
 LABEL org.opencontainers.image.version="${LIGHTRAG_VERSION}" \
       org.opencontainers.image.revision="${LIGHTRAG_COMMIT}" \
       org.opencontainers.image.source="https://github.com/HKUDS/LightRAG"
@@ -21,25 +22,33 @@ RUN apt-get update && \
 
 COPY third_party/LightRAG /opt/lightrag
 COPY patches/lightrag /opt/lightrag-patches
+COPY packages/cloud_native_kg_rules /opt/cloud-native-kg-rules
 COPY extensions/cloud_native_lightrag /opt/cloud-native-lightrag-extension
 COPY scripts/verify_lightrag_vendor.py /opt/build-tools/verify_lightrag_vendor.py
+COPY scripts/prepare_lightrag_runtime.py /opt/build-tools/prepare_lightrag_runtime.py
 
 RUN test -n "${LIGHTRAG_VENDOR_SHA256}" && \
     test -n "${LIGHTRAG_PATCH_SHA256}" && \
+    test -n "${LIGHTRAG_KG_STRATEGY_PATCH_SHA256}" && \
+    test -n "${LIGHTRAG_RUNTIME_PRUNER_SHA256}" && \
     python /opt/build-tools/verify_lightrag_vendor.py \
       /opt/lightrag --expected "${LIGHTRAG_VENDOR_SHA256}" && \
     echo "${LIGHTRAG_PATCH_SHA256}  /opt/lightrag-patches/0001-api-extension-entrypoints.patch" \
       | sha256sum --check --strict && \
-    echo "${LIGHTRAG_OLLAMA_PATCH_SHA256}  /opt/lightrag-patches/0002-ollama-qwen-thinking.patch" \
+    echo "${LIGHTRAG_KG_STRATEGY_PATCH_SHA256}  /opt/lightrag-patches/0003-native-kg-strategy-hooks.patch" \
+      | sha256sum --check --strict && \
+    echo "${LIGHTRAG_RUNTIME_PRUNER_SHA256}  /opt/build-tools/prepare_lightrag_runtime.py" \
       | sha256sum --check --strict && \
     while IFS= read -r patch_name; do \
       patch --batch --fuzz=0 -d /opt/lightrag -p1 \
         < "/opt/lightrag-patches/${patch_name}"; \
     done < /opt/lightrag-patches/series && \
+    python /opt/build-tools/prepare_lightrag_runtime.py /opt/lightrag && \
     python -m pip install --upgrade "pip==25.1.1" && \
-    python -m pip install "/opt/lightrag[api]" /opt/cloud-native-lightrag-extension \
-      "ollama>=0.1.0,<1.0.0" "faiss-cpu>=1.7.0,<2.0.0" && \
-    python -c "import importlib.metadata as m; assert m.version('lightrag-hku') == '${LIGHTRAG_VERSION}'; assert any(ep.name == 'cloud_native' for ep in m.entry_points(group='lightrag.api_extensions'))" && \
+    python -m pip install "/opt/lightrag[api]" /opt/cloud-native-kg-rules /opt/cloud-native-lightrag-extension \
+      "ollama>=0.1.0,<1.0.0" "asyncpg>=0.31.0,<1.0.0" "pgvector>=0.4.2,<1.0.0" \
+      "qdrant-client==1.15.1" "neo4j>=5.0.0,<7.0.0" && \
+    python -c "import importlib.metadata as m; import lightrag.api.lightrag_server; from lightrag.kg import STORAGES; assert m.version('lightrag-hku') == '${LIGHTRAG_VERSION}'; assert any(ep.name == 'cloud_native' for ep in m.entry_points(group='lightrag.api_extensions')); assert set(STORAGES) == {'PGKVStorage', 'PGDocStatusStorage', 'QdrantVectorDBStorage', 'Neo4JStorage'}" && \
     apt-get purge --yes --auto-remove patch
 
 # LightRAG constructs its tokenizer before binding the HTTP socket. Prewarm the

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
-from sqlite3 import Row
 from typing import Any
 
 
@@ -31,7 +31,13 @@ class SectionRecord:
     metadata: dict[str, Any]
 
     @classmethod
-    def from_row(cls, row: Row) -> SectionRecord:
+    def from_row(cls, row: Mapping[str, Any]) -> SectionRecord:
+        raw_metadata = row.get("metadata_json") or {}
+        metadata = (
+            raw_metadata
+            if isinstance(raw_metadata, dict)
+            else json.loads(str(raw_metadata or "{}"))
+        )
         return cls(
             id=str(row["id"]),
             source_version_id=str(row["source_version_id"]),
@@ -53,7 +59,7 @@ class SectionRecord:
             alignment_group_id=row["alignment_group_id"],
             alignment_section_id=row["alignment_section_id"],
             alignment_confidence=row["alignment_confidence"],
-            metadata=json.loads(str(row["metadata_json"] or "{}")),
+            metadata=metadata,
         )
 
 
@@ -65,4 +71,3 @@ FROM sections sec
 JOIN source_versions sv ON sv.id = sec.source_version_id
 JOIN sources src ON src.id = sv.source_id
 """
-

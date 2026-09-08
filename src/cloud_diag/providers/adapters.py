@@ -35,13 +35,18 @@ class ProviderAdapterClient:
         await self._client.aclose()
 
     async def generate_json(
-        self, target: ModelTarget, system: str, user: str
+        self,
+        target: ModelTarget,
+        system: str,
+        user: str,
+        *,
+        timeout: float | None = None,
     ) -> AdapterResult:
         if not self.settings.configured:
             raise ProviderError("MISSING_API_KEY", retryable=False)
         if self.settings.adapter == "openai_responses":
-            return await self._responses(target, system, user)
-        return await self._chat_completions(target, system, user)
+            return await self._responses(target, system, user, timeout=timeout)
+        return await self._chat_completions(target, system, user, timeout=timeout)
 
     async def probe_models(self) -> tuple[list[str], int]:
         if not self.settings.configured:
@@ -61,26 +66,37 @@ class ProviderAdapterClient:
         return visible, elapsed_ms
 
     async def _responses(
-        self, target: ModelTarget, system: str, user: str
+        self,
+        target: ModelTarget,
+        system: str,
+        user: str,
+        *,
+        timeout: float | None = None,
     ) -> AdapterResult:
         body: dict[str, Any] = {
             "model": target.model,
             "instructions": system,
             "input": user,
-            "max_output_tokens": target.max_output_tokens,
             "store": False,
         }
+        if target.max_output_tokens is not None:
+            body["max_output_tokens"] = target.max_output_tokens
         if target.temperature is not None:
             body["temperature"] = target.temperature
         if target.reasoning_effort is not None:
             body["reasoning"] = {"effort": target.reasoning_effort}
-        response = await self._request("POST", "responses", json=body)
+        response = await self._request("POST", "responses", json=body, timeout=timeout)
         payload = self._response_json(response)
         text = _responses_output_text(payload)
         return AdapterResult(payload=_parse_json_object(text), usage=_responses_usage(payload))
 
     async def _chat_completions(
-        self, target: ModelTarget, system: str, user: str
+        self,
+        target: ModelTarget,
+        system: str,
+        user: str,
+        *,
+        timeout: float | None = None,
     ) -> AdapterResult:
         body: dict[str, Any] = {
             "model": target.model,
@@ -88,15 +104,16 @@ class ProviderAdapterClient:
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            "max_tokens": target.max_output_tokens,
         }
+        if target.max_output_tokens is not None:
+            body["max_tokens"] = target.max_output_tokens
         if target.temperature is not None:
             body["temperature"] = target.temperature
         if target.reasoning_effort is not None:
             body["reasoning_effort"] = target.reasoning_effort
         if self.settings.supports_json_mode:
             body["response_format"] = {"type": "json_object"}
-        response = await self._request("POST", "chat/completions", json=body)
+        response = await self._request("POST", "chat/completions", json=body, timeout=timeout)
         payload = self._response_json(response)
         try:
             content = payload["choices"][0]["message"]["content"]
@@ -107,10 +124,15 @@ class ProviderAdapterClient:
         return AdapterResult(payload=_parse_json_object(content), usage=_chat_usage(payload))
 
     async def _request(
-        self, method: str, path: str, *, json: dict[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> httpx.Response:
         try:
-            response = await self._client.request(method, path, json=json)
+            response = await self._client.request(method, path, json=json, timeout=timeout)
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise ProviderError("NETWORK_ERROR", retryable=True) from exc
         if not response.is_success:

@@ -6,8 +6,9 @@ from pathlib import Path
 from cloud_diag.compat import (
     LIGHTRAG_COMMIT,
     LIGHTRAG_EXTENSION_VERSION,
-    LIGHTRAG_OLLAMA_PATCH_SHA256,
+    LIGHTRAG_KG_PATCH_SHA256,
     LIGHTRAG_PATCH_SHA256,
+    LIGHTRAG_RUNTIME_PRUNER_SHA256,
     LIGHTRAG_UPSTREAM_TREE,
     LIGHTRAG_VENDOR_SHA256,
     LIGHTRAG_VERSION,
@@ -22,5 +23,6 @@ def test_runtime_pin_matches_lock_manifest() -> None:
     assert manifest["lightrag"]["git_tree"] == LIGHTRAG_UPSTREAM_TREE
     assert manifest["lightrag"]["vendor_sha256"] == LIGHTRAG_VENDOR_SHA256
     assert manifest["lightrag"]["patches"][0]["sha256"] == LIGHTRAG_PATCH_SHA256
-    assert manifest["lightrag"]["patches"][1]["sha256"] == LIGHTRAG_OLLAMA_PATCH_SHA256
+    assert manifest["lightrag"]["patches"][1]["sha256"] == LIGHTRAG_KG_PATCH_SHA256
+    assert manifest["lightrag"]["runtime_pruner"]["sha256"] == LIGHTRAG_RUNTIME_PRUNER_SHA256
     assert manifest["lightrag"]["extension"]["version"] == LIGHTRAG_EXTENSION_VERSION

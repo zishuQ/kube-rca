@@ -5,7 +5,7 @@ __pycache__
 .mypy_cache
 .ruff_cache
 /data
-corpus/
+runtime/
 cloudnative_rag_corpus.zip
 workspace/
 web/node_modules

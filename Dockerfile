@@ -1,20 +1,27 @@
 FROM python:3.11.13-slim-bookworm
 
+COPY --from=ghcr.io/astral-sh/uv:0.11.14 /uv /uvx /bin/
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/app/.venv \
+    PATH="/app/.venv/bin:$PATH"
 
 RUN addgroup --system app && adduser --system --ingroup app app
 WORKDIR /app
 
-COPY pyproject.toml README.md ./
-COPY src ./src
-COPY migrations ./migrations
-COPY configs ./configs
-RUN python -m pip install --upgrade "pip==25.1.1" \
-    && python -m pip install --force-reinstall .
+COPY --chown=app:app pyproject.toml uv.lock README.md alembic.ini ./
+COPY --chown=app:app src ./src
+COPY --chown=app:app migrations ./migrations
+COPY --chown=app:app configs ./configs
+COPY --chown=app:app packages ./packages
+COPY --chown=app:app scripts ./scripts
+COPY --chown=app:app corpus ./corpus
+COPY --chown=app:app extensions ./extensions
+RUN uv sync --frozen --no-dev --no-editable
 
-RUN mkdir -p /app/data && chown -R app:app /app
 USER app
 EXPOSE 8000
 CMD ["cloud-diag-api"]

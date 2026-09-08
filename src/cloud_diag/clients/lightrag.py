@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 import httpx
+from cloud_native_kg_rules import deterministic_keywords
 from pydantic import BaseModel, ConfigDict, Field
 
 from cloud_diag.compat import LIGHTRAG_COMMIT, LIGHTRAG_EXTENSION_VERSION, LIGHTRAG_VERSION
@@ -40,6 +41,8 @@ class LightRAGEntity(BaseModel):
     entity_name: str | None = None
     entity_type: str | None = None
     description: str | None = None
+    source_id: str | None = None
+    file_path: str | None = None
 
 
 class LightRAGRelationship(BaseModel):
@@ -48,6 +51,11 @@ class LightRAGRelationship(BaseModel):
     src_id: str | None = None
     tgt_id: str | None = None
     description: str | None = None
+    keywords: str | None = None
+    relation_type: str | None = None
+    weight: float | None = None
+    source_id: str | None = None
+    file_path: str | None = None
 
 
 class LightRAGReference(BaseModel):
@@ -76,21 +84,12 @@ class LightRAGQueryDataResponse(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
-class LightRAGGeneratedResponse(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-    response: str
-    references: list[LightRAGReference] = Field(default_factory=list)
-    response_time: float | None = None
-
-
 class LightRAGContractPaths(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     insert_texts: str
     track_status: str
     query_data: str
-    query: str
 
 
 class LightRAGCapabilities(BaseModel):
@@ -104,7 +103,13 @@ class LightRAGCapabilities(BaseModel):
     source_build: bool
     core_indexing_overridden: bool
     core_retrieval_overridden: bool
-    vector_only_ingestion: bool = False
+    kg_extractor: str = "spacy_rules"
+    description_reducer: str = "deterministic"
+    generation_enabled: bool = False
+    storage_backends: dict[str, str] = Field(default_factory=dict)
+    graph_ready: bool = False
+    entity_count: int = Field(default=0, ge=0)
+    relationship_count: int = Field(default=0, ge=0)
     retrieval_modes: list[str] | tuple[str, ...]
     chunk_strategies: list[str] | tuple[str, ...]
     contracts: LightRAGContractPaths
@@ -137,6 +142,23 @@ class LightRAGClient:
         payload = response.json()
         return payload if isinstance(payload, dict) else {"status": "unknown"}
 
+    async def probe_embedding(self) -> None:
+        """Exercise the configured embedding binding and Qdrant search path."""
+
+        response = await self.query_data(
+            "Kubernetes embedding readiness probe",
+            "naive",
+            top_k=1,
+            chunk_top_k=1,
+            enable_rerank=False,
+            hl_keywords=["Kubernetes"],
+            ll_keywords=["readiness"],
+        )
+        if response.status != "success":
+            raise LightRAGError(
+                f"LightRAG embedding probe returned status {response.status!r}"
+            )
+
     async def capabilities(self) -> LightRAGCapabilities:
         response = await self._client.get("/cloud-native/v1/capabilities")
         self._raise(response)
@@ -161,6 +183,21 @@ class LightRAGClient:
             mismatches.append("LightRAG was not built from the pinned source tree")
         if capabilities.core_indexing_overridden or capabilities.core_retrieval_overridden:
             mismatches.append("LightRAG core indexing/retrieval override was reported")
+        if capabilities.kg_extractor != self.settings.kg_extractor:
+            mismatches.append("LightRAG KG extractor does not match spacy_rules")
+        if capabilities.description_reducer != self.settings.description_reducer:
+            mismatches.append("LightRAG description reducer does not match deterministic")
+        if capabilities.generation_enabled or self.settings.generation_enabled:
+            mismatches.append("LightRAG generation must be disabled")
+        expected_storage = {
+            "kv": "PGKVStorage",
+            "doc_status": "PGDocStatusStorage",
+            "vector": "QdrantVectorDBStorage",
+            "graph": "Neo4JStorage",
+        }
+        for name, backend in expected_storage.items():
+            if capabilities.storage_backends.get(name) != backend:
+                mismatches.append(f"LightRAG storage backend mismatch for {name}")
         required_modes = {"local", "global", "hybrid", "naive", "mix"}
         if not required_modes.issubset(capabilities.retrieval_modes):
             mismatches.append("Required LightRAG retrieval modes are missing")
@@ -168,7 +205,6 @@ class LightRAGClient:
             "insert_texts": "/documents/texts",
             "track_status": "/documents/track_status/{track_id}",
             "query_data": "/query/data",
-            "query": "/query",
         }
         for field, expected_path in required_contracts.items():
             if getattr(capabilities.contracts, field) != expected_path:
@@ -214,6 +250,12 @@ class LightRAGClient:
                 continue
         return counts
 
+    async def reprocess_failed(self) -> None:
+        """Resume failed or interrupted documents through LightRAG's native pipeline."""
+
+        response = await self._client.post("/documents/reprocess_failed", json={})
+        self._raise(response)
+
     async def find_document_tracks(self, file_sources: list[str]) -> dict[str, str]:
         """Find LightRAG track ids for a set of normalized file sources.
 
@@ -246,6 +288,9 @@ class LightRAGClient:
                         continue
                     file_source = document.get("file_path")
                     track_id = document.get("track_id")
+                    status = str(document.get("status") or "").lower()
+                    if status and status.rsplit(".", 1)[-1] in {"failed", "failure"}:
+                        continue
                     if file_source in wanted and track_id:
                         found[str(file_source)] = str(track_id)
             pagination = payload.get("pagination")
@@ -262,13 +307,24 @@ class LightRAGClient:
         top_k: int | None = None,
         chunk_top_k: int | None = None,
         enable_rerank: bool = False,
+        hl_keywords: list[str] | None = None,
+        ll_keywords: list[str] | None = None,
     ) -> LightRAGQueryDataResponse:
+        fallback_keywords = deterministic_keywords(query)
+        resolved_hl_keywords = hl_keywords or list(fallback_keywords.high_level)
+        resolved_ll_keywords = ll_keywords or list(fallback_keywords.low_level)
+        if not resolved_hl_keywords or not resolved_ll_keywords:
+            raise ValueError(
+                "LightRAG query_data requires deterministic high- and low-level keywords"
+            )
         payload: dict[str, Any] = {
             "query": query,
             "mode": mode,
             "enable_rerank": enable_rerank,
             "include_references": True,
             "include_chunk_content": True,
+            "hl_keywords": resolved_hl_keywords,
+            "ll_keywords": resolved_ll_keywords,
         }
         if top_k is not None:
             payload["top_k"] = top_k
@@ -277,26 +333,6 @@ class LightRAGClient:
         response = await self._client.post("/query/data", json=payload)
         self._raise(response)
         return LightRAGQueryDataResponse.model_validate(response.json())
-
-    async def query(
-        self,
-        query: str,
-        mode: Literal["local", "global", "hybrid", "naive", "mix"] = "mix",
-        *,
-        enable_rerank: bool = True,
-    ) -> LightRAGGeneratedResponse:
-        response = await self._client.post(
-            "/query",
-            json={
-                "query": query,
-                "mode": mode,
-                "enable_rerank": enable_rerank,
-                "include_references": True,
-                "include_chunk_content": True,
-            },
-        )
-        self._raise(response)
-        return LightRAGGeneratedResponse.model_validate(response.json())
 
     @staticmethod
     def _raise(response: httpx.Response) -> None:

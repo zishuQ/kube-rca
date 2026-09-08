@@ -38,6 +38,15 @@ def test_official_source_policy_accepts_kubernetes_and_rejects_impersonation() -
         )
 
 
+def test_official_kubernetes_license_may_use_repository_canonical_url() -> None:
+    OfficialSourcePolicy().validate(
+        source(
+            "https://github.com/kubernetes/website/blob/HEAD/LICENSE",
+            "https://github.com/kubernetes/website.git",
+        )
+    )
+
+
 def test_curated_source_does_not_claim_official_status() -> None:
     OfficialSourcePolicy().validate(
         source(
@@ -46,4 +55,3 @@ def test_curated_source_does_not_claim_official_status() -> None:
             tier="curated",
         )
     )
-
