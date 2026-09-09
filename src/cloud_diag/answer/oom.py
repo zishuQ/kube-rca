@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_CEILING, Decimal, DecimalException, localcontext
 from typing import Any, Literal, cast
 
 import yaml
@@ -65,40 +65,42 @@ def parse_kubernetes_quantity(value: str) -> MemoryQuantity | None:
     """Parse a Kubernetes resource Quantity. ``m`` is milli; ``M`` is decimal mega."""
 
     raw = value.strip().replace(" ", "").strip("'\"")
+    if len(raw) > 128:
+        return None
     match = re.fullmatch(r"(\d+(?:\.\d+)?)([eE][+-]?\d+)?([A-Za-z]+)?", raw)
-    if not match:
+    if not match or (match.group(2) and match.group(3)):
         return None
     try:
-        number = Decimal(match.group(1) + (match.group(2) or ""))
-    except Exception:
+        with localcontext() as context:
+            context.prec = 40
+            context.Emax = 64
+            context.Emin = -64
+            number = Decimal(match.group(1) + (match.group(2) or ""))
+            if not number.is_finite() or number < 0 or number.adjusted() > 18:
+                return None
+            amount = _quantity_bytes(number, match.group(3) or "")
+            if not amount.is_finite() or amount < 0 or amount > 2**63 - 1:
+                return None
+            return MemoryQuantity(raw=raw, bytes=int(amount))
+    except (DecimalException, ValueError, OverflowError):
         return None
-    if number < 0:
-        return None
-    suffix = match.group(3) or ""
-    try:
-        amount = _quantity_bytes(number, suffix)
-    except ValueError:
-        return None
-    if amount < 0:
-        return None
-    return MemoryQuantity(raw=raw, bytes=int(amount))
 
 
 def _quantity_bytes(number: Decimal, suffix: str) -> Decimal:
     if suffix == "m":
-        return (number / Decimal(1000)).to_integral_value(rounding=ROUND_DOWN)
+        return (number / Decimal(1000)).to_integral_value(rounding=ROUND_CEILING)
     if suffix in _BINARY_UNITS:
-        return (number * Decimal(_BINARY_UNITS[suffix])).to_integral_value(rounding=ROUND_DOWN)
+        return (number * Decimal(_BINARY_UNITS[suffix])).to_integral_value(rounding=ROUND_CEILING)
     folded = {key.casefold(): key for key in _BINARY_UNITS}
     if suffix.casefold() in folded and suffix.endswith(("i", "I")):
         canonical = folded[suffix.casefold()]
         return (number * Decimal(_BINARY_UNITS[canonical])).to_integral_value(
-            rounding=ROUND_DOWN
+            rounding=ROUND_CEILING
         )
     if suffix in _DECIMAL_UNITS:
-        return (number * Decimal(_DECIMAL_UNITS[suffix])).to_integral_value(rounding=ROUND_DOWN)
+        return (number * Decimal(_DECIMAL_UNITS[suffix])).to_integral_value(rounding=ROUND_CEILING)
     if suffix == "":
-        return number.to_integral_value(rounding=ROUND_DOWN)
+        return number.to_integral_value(rounding=ROUND_CEILING)
     raise ValueError(f"unsupported quantity suffix {suffix!r}")
 
 
@@ -129,7 +131,9 @@ def extract_container_facts(
 ) -> ContainerFacts:
     parsed: list[tuple[str, _ParsedContainer]] = []
     for evidence_id, candidate in incident_items:
-        parsed.extend((evidence_id, item) for item in _parse_candidate(candidate.text))
+        for item in _parse_candidate(candidate.text):
+            item.source_ids = [evidence_id]
+            parsed.append((evidence_id, item))
     identities = {(item.pod_uid, item.container) for _, item in parsed if item.container}
     if len({uid for uid, _ in identities if uid}) > 1:
         return ContainerFacts(source_ids=[item[0] for item in incident_items])
@@ -142,9 +146,10 @@ def extract_container_facts(
         if facts.namespace is None:
             facts.namespace = _first(r"namespace:\s*([a-z0-9.-]+)", question) or facts.namespace
         return facts
-    if len({item.container for _, item in parsed if item.container}) == 1 and len(
-        {item.pod_uid for _, item in parsed if item.pod_uid}
-    ) <= 1:
+    if (
+        len({item.container for _, item in parsed if item.container}) == 1
+        and len({item.pod_uid for _, item in parsed if item.pod_uid}) <= 1
+    ):
         merged = _merge_same_identity(parsed)
         if merged is not None:
             return _facts_from_parsed(parsed[0][0], merged, incident_items)
@@ -165,6 +170,7 @@ class _ParsedContainer:
     restart_count: int | None = None
     workload_kind: WorkloadKind | None = None
     workload_name: str | None = None
+    source_ids: list[str] = field(default_factory=list)
 
 
 def _facts_from_parsed(
@@ -183,9 +189,12 @@ def _facts_from_parsed(
         workload_kind=parsed.workload_kind,
         workload_name=parsed.workload_name,
         namespace=parsed.namespace,
-        source_ids=[evidence_id]
-        if evidence_id
-        else [item[0] for item in incident_items],
+        source_ids=list(
+            dict.fromkeys(
+                parsed.source_ids
+                or ([evidence_id] if evidence_id else [item[0] for item in incident_items])
+            )
+        ),
     )
 
 
@@ -196,14 +205,20 @@ def _merge_same_identity(
         return None
     merged = parsed[0][1]
     for _, item in parsed[1:]:
-        if item.pod_uid and merged.pod_uid and item.pod_uid != merged.pod_uid:
+        if not _same_identity(merged, item):
             return None
+        for name in ("heap", "limit", "reason", "exit_code", "restart_count"):
+            left, right = getattr(merged, name), getattr(item, name)
+            if left is not None and right is not None:
+                if isinstance(left, MemoryQuantity) and isinstance(right, MemoryQuantity):
+                    if left.bytes != right.bytes:
+                        return None
+                elif left != right:
+                    return None
         merged.heap = merged.heap or item.heap
         merged.limit = merged.limit or item.limit
         merged.reason = merged.reason or item.reason
-        merged.exit_code = (
-            merged.exit_code if merged.exit_code is not None else item.exit_code
-        )
+        merged.exit_code = merged.exit_code if merged.exit_code is not None else item.exit_code
         merged.restart_count = (
             merged.restart_count if merged.restart_count is not None else item.restart_count
         )
@@ -212,7 +227,26 @@ def _merge_same_identity(
         merged.workload_kind = merged.workload_kind or item.workload_kind
         merged.workload_name = merged.workload_name or item.workload_name
         merged.container = merged.container or item.container
+        merged.source_ids = list(dict.fromkeys([*merged.source_ids, *item.source_ids]))
     return merged
+
+
+def _same_identity(left: _ParsedContainer, right: _ParsedContainer) -> bool:
+    if not left.container or left.container != right.container:
+        return False
+    for name in ("namespace", "workload_kind", "workload_name"):
+        a, b = getattr(left, name), getattr(right, name)
+        if a and b and a != b:
+            return False
+    if left.pod_uid or right.pod_uid:
+        return bool(left.pod_uid and left.pod_uid == right.pod_uid)
+    return bool(
+        left.namespace
+        and left.namespace == right.namespace
+        and left.workload_kind == right.workload_kind == "Pod"
+        and left.workload_name
+        and left.workload_name == right.workload_name
+    )
 
 
 def _parse_candidate(text: str) -> list[_ParsedContainer]:
@@ -250,9 +284,7 @@ def _parse_workload(document: dict[str, Any]) -> list[_ParsedContainer]:
         document["metadata"] if isinstance(document.get("metadata"), dict) else {}
     )
     spec: dict[str, Any] = document["spec"] if isinstance(document.get("spec"), dict) else {}
-    status: dict[str, Any] = (
-        document["status"] if isinstance(document.get("status"), dict) else {}
-    )
+    status: dict[str, Any] = document["status"] if isinstance(document.get("status"), dict) else {}
     pod_uid = str(metadata.get("uid") or "") or None
     namespace = str(metadata.get("namespace") or "") or None
     workload_name = str(metadata.get("name") or "") or None
@@ -269,9 +301,7 @@ def _parse_workload(document: dict[str, Any]) -> list[_ParsedContainer]:
             template["spec"] if isinstance(template.get("spec"), dict) else {}
         )
         containers = pod_spec.get("containers")
-        metadata = (
-            template["metadata"] if isinstance(template.get("metadata"), dict) else metadata
-        )
+        metadata = template["metadata"] if isinstance(template.get("metadata"), dict) else metadata
     if not isinstance(containers, list):
         return []
     statuses = {

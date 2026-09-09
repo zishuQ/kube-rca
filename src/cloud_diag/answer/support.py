@@ -7,9 +7,7 @@ from cloud_diag.answer.models import Citation
 
 SupportStatus = Literal["supported", "unsupported", "unknown"]
 
-_SOURCE_WRAPPER = re.compile(
-    r"\A# [^\n]+\n+|\n+<!-- cloud-native-source:[^>]+ -->\s*\Z"
-)
+_SOURCE_WRAPPER = re.compile(r"\A# [^\n]+\n+|\n+<!-- cloud-native-source:[^>]+ -->\s*\Z")
 _NEGATION = re.compile(
     r"(?:\bnot\b|\bnever\b|wasn't|was not|未(?:发生|观察到|出现)?|没有|并非|未观察到)",
     re.I,
@@ -199,7 +197,9 @@ def _atomic_facts_covered(claim: str, quote: str) -> bool:
         return False
     compact_claim = re.sub(r"\s+", "", claim)
     compact_quote = re.sub(r"\s+", "", quote)
-    if compact_claim and compact_claim in compact_quote:
+    # A substring can omit a condition, negation, subject or qualifier. Without
+    # a semantic verifier, only a complete quoted statement is a safe restatement.
+    if compact_claim and compact_claim == compact_quote:
         return True
     if not _topics(claim):
         return False

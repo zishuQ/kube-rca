@@ -169,7 +169,7 @@ def _neutral_path(source_path: str) -> str:
     for language in ("en", "zh-cn"):
         prefix = f"content/{language}/"
         if path.startswith(prefix):
-            return f"content/<language>/{path[len(prefix):]}"
+            return f"content/<language>/{path[len(prefix) :]}"
     return path
 
 
@@ -289,8 +289,7 @@ async def _wait_for_tracks(
             if not isinstance(summary, dict):
                 continue
             normalized = {
-                str(key).lower().rsplit(".", 1)[-1]: int(value)
-                for key, value in summary.items()
+                str(key).lower().rsplit(".", 1)[-1]: int(value) for key, value in summary.items()
             }
             total = int(payload.get("total_count") or sum(normalized.values()))
             failed = normalized.get("failed", 0)
@@ -337,6 +336,7 @@ async def run(args: argparse.Namespace) -> dict[str, int]:
     )
     alignments = _pair_alignment(corpus_dir, records, normalizers)
     tracks: set[str] = set()
+    job_ids: set[str] = set()
     imported = 0
     sections = 0
     try:
@@ -357,6 +357,7 @@ async def run(args: argparse.Namespace) -> dict[str, int]:
             imported += 1
             sections += len(result.section_ids)
             tracks.update(result.track_ids)
+            job_ids.update(result.job_ids)
             if index == 1 or index == len(records) or index % args.progress_every == 0:
                 print(
                     (
@@ -365,8 +366,15 @@ async def run(args: argparse.Namespace) -> dict[str, int]:
                     ),
                     flush=True,
                 )
-        job_rows = await database.fetch_all(
-            "SELECT remote_state, status, lightrag_track_id FROM ingestion_jobs"
+        job_rows = (
+            await database.fetch_all(
+                "SELECT id, remote_state, status, lightrag_track_id FROM ingestion_jobs "
+                "WHERE id IN :job_ids",
+                {"job_ids": sorted(job_ids)},
+                expanding=("job_ids",),
+            )
+            if job_ids
+            else []
         )
         unfinished = [
             row
@@ -375,20 +383,22 @@ async def run(args: argparse.Namespace) -> dict[str, int]:
             not in {"confirmed", "completed", "submitted", "unknown_reconciled"}
             or not row["lightrag_track_id"]
         ]
-        if args.wait and tracks and not unfinished:
+        missing_jobs = len(job_ids - {str(row["id"]) for row in job_rows})
+        unfinished_count = len(unfinished) + missing_jobs
+        if args.wait and tracks and not unfinished_count:
             await _wait_for_tracks(client, tracks, args.wait_timeout, args.poll_seconds)
-        complete = bool(tracks) and not unfinished
+        complete = bool(tracks) and not unfinished_count
         label = "import complete" if complete else "import incomplete"
         print(
             f"[{label}] documents={imported} sections={sections} "
-            f"tracks={len(tracks)} unfinished_jobs={len(unfinished)}"
+            f"tracks={len(tracks)} unfinished_jobs={unfinished_count}"
         )
         return {
             "documents": imported,
             "sections": sections,
             "tracks": len(tracks),
             "complete": complete,
-            "unfinished_jobs": len(unfinished),
+            "unfinished_jobs": unfinished_count,
         }
     finally:
         await client.close()

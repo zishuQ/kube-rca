@@ -25,8 +25,7 @@ run_router = APIRouter(
 
 def _validated_overrides(payload: DiagnosisRequest) -> dict[ModelRole, tuple[str, str]]:
     return {
-        role: (choice.provider, choice.model)
-        for role, choice in payload.model_overrides.items()
+        role: (choice.provider, choice.model) for role, choice in payload.model_overrides.items()
     }
 
 
@@ -43,6 +42,8 @@ async def diagnose(payload: DiagnosisRequest, request: Request) -> DiagnosisResu
             return await container.diagnosis.diagnose(payload)
     except IncidentArtifactError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="EXECUTION_TIMEOUT") from exc
 
 
 @router.get("")
@@ -75,6 +76,8 @@ async def list_diagnoses(
         }
         for row in rows
     ]
+
+
 @router.post("/stream")
 async def diagnose_stream(payload: DiagnosisRequest, request: Request) -> StreamingResponse:
     container = get_container(request)
@@ -88,6 +91,8 @@ async def diagnose_stream(payload: DiagnosisRequest, request: Request) -> Stream
             run_id = await container.diagnosis.start_stream(payload)
     except IncidentArtifactError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="EXECUTION_TIMEOUT") from exc
     return StreamingResponse(
         _stream_events(container, run_id, 0),
         media_type="text/event-stream",
@@ -135,6 +140,8 @@ async def resume_diagnosis(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="EXECUTION_TIMEOUT") from exc
     return StreamingResponse(
         _stream_events(container, run_id, _event_sequence(last_event_id)),
         media_type="text/event-stream",
@@ -154,9 +161,7 @@ async def get_stream_result(run_id: str, request: Request) -> DiagnosisResult:
     return result
 
 
-async def _stream_events(
-    container: Container, run_id: str, sequence: int
-) -> AsyncIterator[str]:
+async def _stream_events(container: Container, run_id: str, sequence: int) -> AsyncIterator[str]:
     diagnosis = container.diagnosis
     settings = container.settings.agentic_rag
     heartbeat_at = asyncio.get_running_loop().time()

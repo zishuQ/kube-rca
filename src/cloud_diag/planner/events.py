@@ -27,6 +27,7 @@ class AgentRun(BaseModel):
     last_event_sequence: int
     result_json: dict[str, Any] | None = None
     error_code: str | None = None
+    request_snapshot: dict[str, Any] | None = None
 
 
 class AgentEventStore:
@@ -61,13 +62,22 @@ class AgentEventStore:
     def __init__(self, database: Database) -> None:
         self.database = database
 
-    async def create(self, run_id: str, input_hash: str, graph_version: str) -> None:
+    async def create(
+        self,
+        run_id: str,
+        input_hash: str,
+        graph_version: str,
+        *,
+        request_snapshot: dict[str, Any] | None = None,
+    ) -> None:
         now = datetime.now(UTC)
         await self.database.execute(
             """
             INSERT INTO agent_runs(
-                run_id, input_hash, graph_version, status, created_at, updated_at
-            ) VALUES (:run_id, :input_hash, :graph_version, 'created', :now, :now)
+                run_id, input_hash, graph_version, status, created_at, updated_at,
+                request_snapshot
+            ) VALUES (:run_id, :input_hash, :graph_version, 'created', :now, :now,
+                      CAST(:request_snapshot AS jsonb))
             ON CONFLICT(run_id) DO NOTHING
             """,
             {
@@ -75,6 +85,9 @@ class AgentEventStore:
                 "input_hash": input_hash,
                 "graph_version": graph_version,
                 "now": now,
+                "request_snapshot": json.dumps(request_snapshot, ensure_ascii=False)
+                if request_snapshot is not None
+                else None,
             },
         )
 
@@ -82,7 +95,7 @@ class AgentEventStore:
         row = await self.database.fetch_one(
             """
             SELECT run_id, input_hash, graph_version, status, last_event_sequence,
-                   result_json, error_code
+                   result_json, error_code, request_snapshot
             FROM agent_runs WHERE run_id = :run_id
             """,
             {"run_id": run_id},
@@ -313,7 +326,7 @@ class AgentEventStore:
         async with self.database.transaction() as connection:
             await self.database.execute(
                 """
-                UPDATE agent_runs SET checkpoint_deleted_at=:now
+                UPDATE agent_runs SET checkpoint_deleted_at=:now, request_snapshot=NULL
                 WHERE run_id=:run_id AND status='completed'
                 """,
                 {"run_id": run_id, "now": now},
@@ -322,7 +335,8 @@ class AgentEventStore:
             await self.database.execute(
                 """
                 UPDATE agent_runs
-                SET status='expired', result_json=NULL, checkpoint_deleted_at=:now,
+                SET status='expired', result_json=NULL, request_snapshot=NULL,
+                    checkpoint_deleted_at=:now,
                     lease_owner=NULL, lease_expires_at=NULL, updated_at=:now
                 WHERE run_id=:run_id AND status IN ('failed', 'interrupted')
                 """,

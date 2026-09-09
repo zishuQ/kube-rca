@@ -26,22 +26,51 @@ class MemoryDatabase:
         if "FROM sections" in query:
             return []
         source = (params or {}).get("source_version_id")
+        job_ids = (params or {}).get("job_ids")
         return [
-            row
+            dict(row)
             for row in self.jobs.values()
             if source is None or row.get("source_version_id") == source
+            if job_ids is None or row.get("id") in job_ids
         ]
 
     async def fetch_one(self, query: str, params: dict[str, Any] | None = None, **_: Any) -> Any:
         payload = dict(params or {})
-        if "RETURNING" in query and "claim_owner" in query:
+        if "RETURNING" in query and ":claimed_state" in query:
             row = self.jobs.get(str(payload.get("id")))
-            allowed = {"pending", "failed", "unknown", "partial_failed"}
+            allowed = (
+                {"unknown", "submitting"}
+                if payload["reconcile_only"]
+                else {"pending", "failed", "partial_failed", "claimed"}
+            )
             if not row or str(row.get("remote_state") or row.get("status")) not in allowed:
                 return None
-            row["status"] = "submitting"
-            row["remote_state"] = "submitting"
+            if row.get("lease_expires_at") and row["lease_expires_at"] > payload["updated_at"]:
+                return None
+            row["status"] = payload["claimed_state"]
+            row["remote_state"] = payload["claimed_state"]
             row["claim_owner"] = payload.get("owner")
+            row["lease_expires_at"] = payload["expires"]
+            return dict(row)
+        if "RETURNING" in query and "claim_owner" in query:
+            row = self.jobs.get(str(payload.get("id")))
+            now = payload.get("now") or payload["updated_at"]
+            if not row or row.get("claim_owner") != payload.get("owner"):
+                return None
+            if not row.get("lease_expires_at") or row["lease_expires_at"] <= now:
+                return None
+            if "remote_state='claimed'" in query:
+                if row["remote_state"] != "claimed":
+                    return None
+                row.update(status="submitting", remote_state="submitting")
+            else:
+                row.update(
+                    status=payload["status"],
+                    remote_state=payload["remote_state"],
+                    lightrag_track_id=payload["track_id"],
+                    claim_owner=None,
+                    lease_expires_at=None,
+                )
             return dict(row)
         job_id = payload.get("id")
         return self.jobs.get(str(job_id)) if job_id else None
@@ -260,9 +289,7 @@ def test_a18_a19_aggregate_status() -> None:
     assert aggregate_ingestion_status(total=2, processed=0, failed=2) == "failed"
     assert aggregate_ingestion_status(total=3, processed=1, failed=1) == "processing"
     assert (
-        aggregate_ingestion_status(
-            total=3, processed=1, failed=1, remote_available=False
-        )
+        aggregate_ingestion_status(total=3, processed=1, failed=1, remote_available=False)
         == "query_failed"
     )
     assert aggregate_ingestion_status(total="bad", processed=1, failed=0) == "unknown"

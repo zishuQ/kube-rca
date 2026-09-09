@@ -60,9 +60,15 @@ class IncidentClassifier:
         )
         if not _contains_source(result, value):
             return fallback
-        remainder = _uncovered_source(value, result)
-        if remainder:
-            result.logs = _clean_blocks([*result.logs, remainder])
+        # A YAML/JSON value detached from its key is no longer the same evidence.
+        # Keep structured or incompletely partitioned input as a complete document.
+        if not _structured_blocks_intact(value, result) or not _complete_line_partition(
+            value, result
+        ):
+            fallback.question = result.question
+            if not any((fallback.logs, fallback.yaml, fallback.events)):
+                fallback.logs = [value]
+            return fallback
         return result
 
 
@@ -73,21 +79,47 @@ def _clean_blocks(values: list[str]) -> list[str]:
 def _contains_source(result: ClassifiedIncident, raw_input: str) -> bool:
     # The model may only return exact fragments from the input. This guards
     # against accidental evidence fabrication while still allowing grouping.
-    folded = raw_input.casefold()
     return all(
-        value.casefold() in folded
+        value in raw_input
         for value in [result.question, *result.logs, *result.yaml, *result.events]
         if value
     )
 
 
-def _uncovered_source(raw_input: str, result: ClassifiedIncident) -> str:
-    remaining = raw_input
+def _complete_line_partition(raw_input: str, result: ClassifiedIncident) -> bool:
+    covered = bytearray(len(raw_input))
     fragments = [result.question, *result.logs, *result.yaml, *result.events]
     for fragment in fragments:
-        if fragment and fragment in remaining:
-            remaining = remaining.replace(fragment, "", 1)
-    return remaining.strip()
+        if not fragment:
+            continue
+        start = raw_input.find(fragment)
+        end = start + len(fragment)
+        if start < 0 or (start and raw_input[start - 1] != "\n"):
+            return False
+        if end < len(raw_input) and raw_input[end] != "\n":
+            return False
+        covered[start:end] = b"\x01" * len(fragment)
+    return all(mark or char.isspace() for mark, char in zip(covered, raw_input, strict=True))
+
+
+def _structured_blocks_intact(raw_input: str, result: ClassifiedIncident) -> bool:
+    blocks = [*result.logs, *result.yaml, *result.events]
+    if raw_input.lstrip().startswith(("{", "[")):
+        return raw_input in blocks
+    # A YAML document is a contiguous region; a classification boundary cannot
+    # detach an indented subtree or top-level field from its resource identity.
+    region: list[str] = []
+    for line in [*raw_input.splitlines(), "__end_of_input__"]:
+        yaml_line = bool(re.match(r"^(?:\s|[\w.-]+\s*:|---\s*$|\.\.\.\s*$|-\s)", line))
+        if yaml_line and (region or re.match(r"^(?:apiVersion|kind|metadata|spec):", line)):
+            region.append(line)
+            continue
+        if region:
+            text = "\n".join(region).strip()
+            if not any(text in block for block in blocks):
+                return False
+            region = []
+    return True
 
 
 def _heuristic_classify(raw_input: str) -> ClassifiedIncident:

@@ -286,7 +286,7 @@ class DeepAgenticGraph:
             "rewrite_calls": 0,
             "repair_count": 0,
             "retrieval_tokens": 0,
-            "active_elapsed_ms": self._elapsed(started),
+            "active_elapsed_ms": int(state.get("active_elapsed_ms", 0)) + self._elapsed(started),
             "degraded": False,
             "hyde_used": False,
             "stop_reason": "",

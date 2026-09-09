@@ -265,9 +265,7 @@ class AnswerComposer:
             return [], False
 
     @staticmethod
-    def _extractive_fallback(
-        question: str, evidence: dict[str, Candidate]
-    ) -> list[ClaimDraft]:
+    def _extractive_fallback(question: str, evidence: dict[str, Candidate]) -> list[ClaimDraft]:
         drafts: list[ClaimDraft] = []
         document_items = [
             (evidence_id, candidate)
@@ -326,9 +324,7 @@ class AnswerComposer:
         return drafts
 
 
-def _generic_diagnostic_fallback(
-    combined: str, evidence_ids: list[str]
-) -> list[ClaimDraft]:
+def _generic_diagnostic_fallback(combined: str, evidence_ids: list[str]) -> list[ClaimDraft]:
     signal = _diagnostic_signal(combined)
     cause, immediate, verification, risk = _scenario_guidance(signal)
     if "验证" not in verification:
@@ -471,11 +467,21 @@ def _oom_fallback(
     node_status = _find_evidence(incident_items, r"MemoryPressure\s*[:=]\s*False")
     observation_ids = list(dict.fromkeys(facts.source_ids))
     document_ids = _evidence_ids(memory_doc, inspection_doc, rollout_doc)
-    kind = facts.workload_kind or "Deployment"
-    resource = "deployment" if kind == "Pod" else kind.casefold()
+    kind = facts.workload_kind
+    resource = kind.casefold() if kind else "workload"
     namespace = facts.namespace
     scope = f" -n {namespace}" if namespace else ""
     workload_arg = facts.workload_name or f"<{resource}>"
+    if kind in {"Deployment", "StatefulSet", "DaemonSet"} and facts.workload_name:
+        recovery = (
+            f"先保留现场并核实最近变更；确认需要回滚时，执行 "
+            f"kubectl{scope} rollout undo {resource}/{workload_arg} 回滚该 {kind}。"
+        )
+    else:
+        recovery = (
+            "先保留现场并检查 Pod 的 metadata.ownerReferences，核实实际控制器及最近变更。"
+            "当前没有可验证的控制器回滚目标，不能将 Pod 名称当作 Deployment 名称。"
+        )
 
     observations: list[str] = []
     if facts.reason == "OOMKilled":
@@ -568,13 +574,12 @@ def _oom_fallback(
             text=cause,
             status=cause_status,
             confidence=confidence,
-            evidence_ids=observation_ids[:1] + document_ids[:1],
+            evidence_ids=observation_ids + document_ids[:1],
         ),
         ClaimDraft(
             category="action",
             text=(
-                f"建议先保留现场：执行 kubectl{scope} rollout undo {resource}/{workload_arg} "
-                f"回滚该 {kind}。下一步验证容器 working set 是否触及 memory limit，"
+                recovery + "下一步验证容器 working set 是否触及 memory limit，"
                 "以及堆外内存/页缓存是否被计入；不要只根据 Xmx 与 limit 的字符串比较下结论。"
             ),
             status="inference" if document_ids else "speculation",

@@ -12,7 +12,7 @@ from functools import partial
 from typing import Any, Literal, cast
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from cloud_diag.answer.composer import AnswerComposer
 from cloud_diag.answer.evidence_graph import EvidenceGraphBuilder
@@ -71,18 +71,15 @@ class ModelOverride(BaseModel):
 
 
 class DiagnosisRequest(BaseModel):
+    _original_input_hash: str | None = PrivateAttr(default=None)
     question: str = Field(min_length=2, max_length=20_000)
     raw_input: str | None = Field(default=None, min_length=2, max_length=2_000_000)
     artifacts: IncidentArtifacts = Field(default_factory=IncidentArtifacts)
     force_depth: Literal["fast", "deep"] | None = None
     subject_id: str | None = Field(default=None, max_length=200)
-    products: list[Literal["kubernetes"]] = Field(
-        default_factory=list, max_length=3
-    )
+    products: list[Literal["kubernetes"]] = Field(default_factory=list, max_length=3)
     product_versions: list[str] = Field(default_factory=list, max_length=10)
-    model_overrides: dict[ModelRole, ModelOverride] = Field(
-        default_factory=dict, max_length=6
-    )
+    model_overrides: dict[ModelRole, ModelOverride] = Field(default_factory=dict, max_length=6)
 
 
 class DiagnosisResult(BaseModel):
@@ -143,9 +140,7 @@ class DiagnosisService:
             os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
             os.environ.setdefault("LANGCHAIN_TRACING_V2", "false")
             os.environ.setdefault("LANGSMITH_TRACING", "false")
-            context = AsyncPostgresSaver.from_conn_string(
-                self.settings.checkpoint_database_url
-            )
+            context = AsyncPostgresSaver.from_conn_string(self.settings.checkpoint_database_url)
             saver = await context.__aenter__()
             await saver.setup()
             self._checkpointer_context = cast(
@@ -206,13 +201,9 @@ class DiagnosisService:
         self, request: DiagnosisRequest, model_trace: list[ModelCallTrace]
     ) -> DiagnosisResult:
         started = time.monotonic()
-        budget = self._budget(
-            "deep" if request.force_depth == "deep" else "fast", started=started
-        )
+        budget = self._budget("deep" if request.force_depth == "deep" else "fast", started=started)
         request = await self._prepare_request(request, remaining=budget.remaining_seconds)
-        run_id = stable_id(
-            "run", datetime.now(UTC).isoformat(), request.question, length=24
-        )
+        run_id = stable_id("run", datetime.now(UTC).isoformat(), request.question, length=24)
         incident_candidates, artifact_kinds, incident_clues = self._incident_evidence(
             run_id, request.artifacts
         )
@@ -229,6 +220,7 @@ class DiagnosisService:
                 incident_candidates,
                 artifact_kinds,
                 model_trace,
+                budget=self._budget("deep", started=started),
             )
 
         budget.consume_rewrite()
@@ -282,9 +274,7 @@ class DiagnosisService:
                 answer = answer.model_copy(
                     update={
                         "degraded": True,
-                        "warnings": list(
-                            dict.fromkeys([*answer.warnings, "GENERATION_TIMEOUT"])
-                        ),
+                        "warnings": list(dict.fromkeys([*answer.warnings, "GENERATION_TIMEOUT"])),
                     }
                 )
             graph = self.graph_builder.build(
@@ -342,29 +332,57 @@ class DiagnosisService:
         *,
         resume: bool = False,
         lease_acquired: bool = False,
+        budget: PlannerBudget | None = None,
     ) -> DiagnosisResult:
-        await self.start()
-        assert self.deep_graph is not None
-        input_hash = self._input_hash(request)
-        await self.events.create(run_id, input_hash, self.settings.agentic_rag.graph_version)
-        owner = f"sync-{uuid.uuid4().hex}"
-        if not lease_acquired and not await self.events.acquire(run_id, owner):
-            existing = await self.events.result(run_id)
-            if existing is not None:
-                return DiagnosisResult.model_validate(existing)
-            raise RuntimeError("Diagnosis run is already active")
-        initial = self._deep_initial_state(
-            request, run_id, route, retrieval_query, input_hash
-        )
-        context = self._deep_context(incident_candidates, artifact_kinds, model_trace)
+        budget = budget or self._budget("deep")
+        owns_run = lease_acquired
         try:
-            state = await self.deep_graph.run(initial, context, resume=resume)
+            async with optional_timeout(budget.remaining_seconds):
+                await self.start()
+                assert self.deep_graph is not None
+                input_hash = self._input_hash(request)
+                await self.events.create(
+                    run_id,
+                    input_hash,
+                    self.settings.agentic_rag.graph_version,
+                    request_snapshot=request.model_dump(mode="json"),
+                )
+                owner = f"sync-{uuid.uuid4().hex}"
+                if not lease_acquired and not await self.events.acquire(run_id, owner):
+                    existing = await self.events.result(run_id)
+                    if existing is not None:
+                        return DiagnosisResult.model_validate(existing)
+                    raise RuntimeError("Diagnosis run is already active")
+                owns_run = True
+                initial = self._deep_initial_state(
+                    request, run_id, route, retrieval_query, input_hash
+                )
+                initial["active_elapsed_ms"] = budget.elapsed_ms
+                context = self._deep_context(incident_candidates, artifact_kinds, model_trace)
+                state = await self.deep_graph.run(initial, context, resume=resume)
             result = DiagnosisResult.model_validate(state["result"])
             result.model_trace = list(model_trace)
             await self._persist_model_trace(run_id, model_trace)
             await self.events.complete(run_id, result.model_dump(mode="json"))
             return result
+        except TimeoutError:
+            if not owns_run:
+                raise
+            await self.events.fail(run_id, "EXECUTION_TIMEOUT", interrupted=True)
+            await self.events.emit(
+                run_id,
+                "run.failed",
+                {
+                    "node": "graph",
+                    "status": "interrupted",
+                    "error_code": "EXECUTION_TIMEOUT",
+                    "recoverable": True,
+                },
+            )
+            raise
         except asyncio.CancelledError:
+            if not owns_run:
+                raise
             await self.events.fail(run_id, "EXECUTION_CANCELLED", interrupted=True)
             await self.events.emit(
                 run_id,
@@ -378,6 +396,8 @@ class DiagnosisService:
             )
             raise
         except Exception as exc:
+            if not owns_run:
+                raise
             await self.events.fail(run_id, type(exc).__name__)
             if await self.events.get(run_id):
                 await self.events.emit(
@@ -408,18 +428,23 @@ class DiagnosisService:
             raise
 
     async def start_stream(self, request: DiagnosisRequest) -> str:
-        await self.start()
-        request = await self._prepare_request(request)
-        run_id = stable_id(
-            "run", datetime.now(UTC).isoformat(), request.question, length=24
-        )
+        budget = self._budget("deep")
+        async with optional_timeout(budget.remaining_seconds):
+            await self.start()
+        request = await self._prepare_request(request, remaining=budget.remaining_for(0.05))
+        run_id = stable_id("run", datetime.now(UTC).isoformat(), request.question, length=24)
         incident_candidates, artifact_kinds, incident_clues = self._incident_evidence(
             run_id, request.artifacts
         )
         route = RouteDecision(depth="deep", reason_codes=["STREAM_DEEP"])
         retrieval_query = self._retrieval_query(request, incident_clues)
         input_hash = self._input_hash(request)
-        await self.events.create(run_id, input_hash, self.settings.agentic_rag.graph_version)
+        await self.events.create(
+            run_id,
+            input_hash,
+            self.settings.agentic_rag.graph_version,
+            request_snapshot=request.model_dump(mode="json"),
+        )
         owner = f"stream-{uuid.uuid4().hex}"
         if not await self.events.acquire(run_id, owner):
             raise RuntimeError("Diagnosis run is already active")
@@ -432,6 +457,7 @@ class DiagnosisService:
                 incident_candidates,
                 artifact_kinds,
                 resume=False,
+                budget=budget,
             )
         )
         self._background_tasks[run_id].add_done_callback(
@@ -440,8 +466,13 @@ class DiagnosisService:
         return run_id
 
     async def resume_stream(self, run_id: str, request: DiagnosisRequest) -> str:
-        await self.start()
-        request = await self._prepare_request(request)
+        budget = self._budget("deep")
+        async with optional_timeout(budget.remaining_seconds):
+            await self.start()
+        # Bind the original, sanitized request before any model-dependent work.
+        sanitized = (
+            self._redact_request(request) if self.settings.redact_incident_inputs else request
+        )
         record = await self.events.get(run_id)
         if record is None:
             raise KeyError(run_id)
@@ -449,13 +480,17 @@ class DiagnosisService:
             raise KeyError(run_id)
         if record.graph_version != self.settings.agentic_rag.graph_version:
             raise ValueError("GRAPH_VERSION_MISMATCH")
-        incident_candidates, artifact_kinds, incident_clues = self._incident_evidence(
-            run_id, request.artifacts
-        )
-        if self._input_hash(request) != record.input_hash:
+        if self._input_hash(sanitized) != record.input_hash:
             raise ValueError("INPUT_HASH_MISMATCH")
         if record.status == "completed":
             return run_id
+        if record.request_snapshot is None:
+            raise ValueError("RESUME_INPUT_SNAPSHOT_UNAVAILABLE")
+        request = DiagnosisRequest.model_validate(record.request_snapshot)
+        request._original_input_hash = record.input_hash
+        incident_candidates, artifact_kinds, incident_clues = self._incident_evidence(
+            run_id, request.artifacts
+        )
         active = self._background_tasks.get(run_id)
         if active is not None and not active.done():
             return run_id
@@ -472,6 +507,7 @@ class DiagnosisService:
                 incident_candidates,
                 artifact_kinds,
                 resume=True,
+                budget=budget,
             )
         )
         self._background_tasks[run_id].add_done_callback(
@@ -479,9 +515,7 @@ class DiagnosisService:
         )
         return run_id
 
-    def _discard_background_task(
-        self, run_id: str, _task: asyncio.Task[None]
-    ) -> None:
+    def _discard_background_task(self, run_id: str, _task: asyncio.Task[None]) -> None:
         self._background_tasks.pop(run_id, None)
 
     async def _background_deep(
@@ -494,6 +528,7 @@ class DiagnosisService:
         artifact_kinds: list[str],
         *,
         resume: bool,
+        budget: PlannerBudget | None = None,
     ) -> None:
         with capture_model_calls() as model_trace:
             try:
@@ -507,6 +542,7 @@ class DiagnosisService:
                     model_trace,
                     resume=resume,
                     lease_acquired=True,
+                    budget=budget,
                 )
             except Exception:
                 return
@@ -545,14 +581,10 @@ class DiagnosisService:
         model_trace: list[ModelCallTrace],
     ) -> DeepGraphContext:
         return {
-            "incident_candidates": [
-                item.model_dump(mode="json") for item in incident_candidates
-            ],
+            "incident_candidates": [item.model_dump(mode="json") for item in incident_candidates],
             "artifact_kinds": artifact_kinds,
             "incident_clues": [
-                clue
-                for candidate in incident_candidates
-                for clue in _extract_clues(candidate.text)
+                clue for candidate in incident_candidates for clue in _extract_clues(candidate.text)
             ][:20],
             "model_trace": model_trace,
         }
@@ -576,14 +608,20 @@ class DiagnosisService:
     async def _prepare_request(
         self, request: DiagnosisRequest, *, remaining: float | None = None
     ) -> DiagnosisRequest:
+        started = time.monotonic()
         sanitized = (
             self._redact_request(request) if self.settings.redact_incident_inputs else request
         )
+        original_hash = self._input_hash(sanitized)
+        if remaining is not None:
+            remaining -= time.monotonic() - started
         try:
             async with optional_timeout(remaining):
-                return await self._classify_raw_input(sanitized)
+                prepared = await self._classify_raw_input(sanitized)
         except TimeoutError:
-            return await self._classify_raw_input(sanitized, allow_llm=False)
+            prepared = await self._classify_raw_input(sanitized, allow_llm=False)
+        prepared._original_input_hash = original_hash
+        return prepared
 
     def _redact_request(self, request: DiagnosisRequest) -> DiagnosisRequest:
         return request.model_copy(
@@ -599,6 +637,8 @@ class DiagnosisService:
         )
 
     def _input_hash(self, request: DiagnosisRequest) -> str:
+        if request._original_input_hash is not None:
+            return request._original_input_hash
         artifacts: list[dict[str, object]] = []
         groups = (
             ("logs", request.artifacts.logs),
@@ -607,11 +647,7 @@ class DiagnosisService:
         )
         for kind, values in groups:
             for index, value in enumerate(values):
-                content = (
-                    redact_secrets(value)
-                    if self.settings.redact_incident_inputs
-                    else value
-                )
+                content = redact_secrets(value) if self.settings.redact_incident_inputs else value
                 artifacts.append(
                     {
                         "kind": kind,
@@ -622,7 +658,7 @@ class DiagnosisService:
         raw_input = request.raw_input or ""
         manifest = {
             "version": REDACTION_POLICY_VERSION,
-            "question": request.question if not raw_input else "",
+            "question": request.question,
             "raw_input_sha256": sha256_text(raw_input) if raw_input else "",
             "force_depth": request.force_depth,
             "products": request.products,
@@ -631,7 +667,7 @@ class DiagnosisService:
                 role: choice.model_dump(mode="json")
                 for role, choice in sorted(request.model_overrides.items())
             },
-            "artifacts": [] if raw_input else artifacts,
+            "artifacts": artifacts,
         }
         return sha256_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True))
 
@@ -651,9 +687,9 @@ class DiagnosisService:
             update={
                 "question": question,
                 "artifacts": IncidentArtifacts(
-                    logs=_unique_blocks([*request.artifacts.logs, *classified.logs]),
-                    yaml=_unique_blocks([*request.artifacts.yaml, *classified.yaml]),
-                    events=_unique_blocks([*request.artifacts.events, *classified.events]),
+                    logs=_merge_blocks(request.artifacts.logs, classified.logs),
+                    yaml=_merge_blocks(request.artifacts.yaml, classified.yaml, yaml=True),
+                    events=_merge_blocks(request.artifacts.events, classified.events),
                 ),
             }
         )
@@ -704,9 +740,7 @@ class DiagnosisService:
         documents: list[DocumentInput] = []
         for index, value in enumerate(artifacts.logs):
             documents.append(
-                DocumentInput(
-                    path=f"input/log-{index + 1}.log", kind="logs", content=value
-                )
+                DocumentInput(path=f"input/log-{index + 1}.log", kind="logs", content=value)
             )
         for index, value in enumerate(artifacts.yaml):
             documents.append(
@@ -815,23 +849,27 @@ class DiagnosisService:
                 if any("\u4e00" <= char <= "\u9fff" for char in question)
                 else "en",
                 "route": route.depth,
-                "config": json.dumps({
-                    "route_reasons": route.reason_codes,
-                    "retrieval": self.settings.retrieval.model_dump(),
-                    "planner": self.settings.planner.model_dump(),
-                    "lightrag": {
-                        "version": LIGHTRAG_VERSION,
-                        "commit": LIGHTRAG_COMMIT,
+                "config": json.dumps(
+                    {
+                        "route_reasons": route.reason_codes,
+                        "retrieval": self.settings.retrieval.model_dump(),
+                        "planner": self.settings.planner.model_dump(),
+                        "lightrag": {
+                            "version": LIGHTRAG_VERSION,
+                            "commit": LIGHTRAG_COMMIT,
+                        },
+                        "model_roles": self._model_role_catalog(),
+                        "reranker_model": self.settings.reranker.model,
+                        "corpus_snapshot_sha256": corpus_snapshot,
+                        "query_variants": [variant.model_dump() for variant in variants],
+                        "model_overrides": {
+                            role: choice.model_dump()
+                            for role, choice in (model_overrides or {}).items()
+                        },
                     },
-                    "model_roles": self._model_role_catalog(),
-                    "reranker_model": self.settings.reranker.model,
-                    "corpus_snapshot_sha256": corpus_snapshot,
-                    "query_variants": [variant.model_dump() for variant in variants],
-                    "model_overrides": {
-                        role: choice.model_dump()
-                        for role, choice in (model_overrides or {}).items()
-                    },
-                }, ensure_ascii=False, sort_keys=True),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
                 "started_at": datetime.now(UTC),
             },
         )
@@ -839,9 +877,7 @@ class DiagnosisService:
     def _model_role_catalog(self) -> dict[str, object]:
         return self.settings.model_gateway.safe_catalog()
 
-    async def _persist_model_trace(
-        self, run_id: str, model_trace: list[ModelCallTrace]
-    ) -> None:
+    async def _persist_model_trace(self, run_id: str, model_trace: list[ModelCallTrace]) -> None:
         row = await self.database.fetch_one(
             "SELECT config_json FROM query_runs WHERE id = :run_id", {"run_id": run_id}
         )
@@ -1040,6 +1076,16 @@ class DiagnosisService:
 
 def _unique_blocks(values: list[str]) -> list[str]:
     return list(dict.fromkeys(value for value in values if value.strip()))
+
+
+def _merge_blocks(original: list[str], classified: list[str], *, yaml: bool = False) -> list[str]:
+    blocks = _unique_blocks([*original, *classified])
+    if len(blocks) <= 10:
+        return blocks
+    # The public limit applies to each submitted list. Internal classification
+    # can add blocks: combine them without dropping any content or YAML boundary.
+    separator = "\n---\n" if yaml else "\n\n"
+    return [*blocks[:9], separator.join(blocks[9:])]
 
 
 def _extract_clues(text: str) -> list[str]:
