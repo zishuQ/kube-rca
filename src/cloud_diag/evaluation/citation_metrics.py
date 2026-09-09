@@ -41,8 +41,7 @@ def calculate_citation_metrics(
         if status in {"speculation"} and not valid:
             abstained += 1
         if status == "supported" and any(
-            item.get("verified") is True
-            and item.get("support_status", "supported") == "supported"
+            item.get("verified") is True and item.get("support_status", "unknown") == "supported"
             for item in valid
         ):
             grounded += 1

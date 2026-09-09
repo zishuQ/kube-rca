@@ -472,7 +472,7 @@ def _oom_fallback(
     observation_ids = list(dict.fromkeys(facts.source_ids))
     document_ids = _evidence_ids(memory_doc, inspection_doc, rollout_doc)
     kind = facts.workload_kind or "Deployment"
-    resource = kind.casefold()
+    resource = "deployment" if kind == "Pod" else kind.casefold()
     namespace = facts.namespace
     scope = f" -n {namespace}" if namespace else ""
     workload_arg = facts.workload_name or f"<{resource}>"

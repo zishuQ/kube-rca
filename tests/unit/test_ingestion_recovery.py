@@ -23,6 +23,8 @@ class MemoryDatabase:
     async def fetch_all(
         self, query: str, params: dict[str, Any] | None = None, **_: Any
     ) -> list[Any]:
+        if "FROM sections" in query:
+            return []
         source = (params or {}).get("source_version_id")
         return [
             row
@@ -31,7 +33,17 @@ class MemoryDatabase:
         ]
 
     async def fetch_one(self, query: str, params: dict[str, Any] | None = None, **_: Any) -> Any:
-        job_id = (params or {}).get("id")
+        payload = dict(params or {})
+        if "RETURNING" in query and "claim_owner" in query:
+            row = self.jobs.get(str(payload.get("id")))
+            allowed = {"pending", "failed", "unknown", "partial_failed"}
+            if not row or str(row.get("remote_state") or row.get("status")) not in allowed:
+                return None
+            row["status"] = "submitting"
+            row["remote_state"] = "submitting"
+            row["claim_owner"] = payload.get("owner")
+            return dict(row)
+        job_id = payload.get("id")
         return self.jobs.get(str(job_id)) if job_id else None
 
     async def execute(self, query: str, params: dict[str, Any] | None = None, **_: Any) -> None:
@@ -56,12 +68,6 @@ class MemoryDatabase:
                 "created_at": payload.get("updated_at"),
             }
             return
-        if "UPDATE ingestion_jobs" in query and "remote_state = 'submitting'" in query:
-            row = self.jobs.get(payload["id"])
-            if row and row.get("remote_state") in {"pending", "failed", "unknown"}:
-                row["status"] = "submitting"
-                row["remote_state"] = "submitting"
-            return
         if "UPDATE ingestion_jobs" in query:
             row = self.jobs.get(payload["id"])
             if row is None:
@@ -77,6 +83,10 @@ class FakeLightRAG:
         self.fail_sources: set[str] = set()
         self.drop_track = False
         self.tracks: dict[str, str] = {}
+        self.reprocess_calls = 0
+
+    async def reprocess_failed(self) -> None:
+        self.reprocess_calls += 1
 
     async def insert_texts(
         self, texts: list[str], file_sources: list[str], chunking: dict[str, object]

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import uuid
 from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any, Protocol
+
+import httpx
 
 from cloud_diag.clients.lightrag import LightRAGTrackResponse
 from cloud_diag.db.connection import Database
@@ -16,7 +19,7 @@ from cloud_diag.provenance.policy import OfficialSourcePolicy
 from cloud_diag.provenance.source_registry import SourceRegistry
 
 INDEX_GENERATION = "pg-v1"
-ACTIVE_REMOTE_STATES = {"pending", "submitting", "submitted", "unknown", "failed"}
+CLAIMABLE_STATES = ("pending", "failed", "unknown", "partial_failed")
 
 
 class TextIndexClient(Protocol):
@@ -207,39 +210,63 @@ class IngestionService:
             reconciled = await self._reconcile(current, file_sources)
             if reconciled is not None:
                 return reconciled
-            return current
         if remote_state in {"confirmed", "completed", "submitted"} and current.get(
             "lightrag_track_id"
         ):
             return current
         if planned is None:
             return current
-        claimed = await self._claim_job(current)
+        owner = uuid.uuid4().hex
+        claimed = await self._claim_job(current, owner)
         if not claimed:
             refreshed = await self.database.fetch_one(
                 "SELECT * FROM ingestion_jobs WHERE id = :id", {"id": current["id"]}
             )
             return dict(refreshed) if refreshed else current
+        if remote_state == "partial_failed" and claimed.get("lightrag_track_id"):
+            return await self._reprocess_job(dict(claimed))
         return await self._submit_job(dict(claimed), planned)
 
-    async def _claim_job(self, job: dict[str, Any]) -> dict[str, Any] | None:
+    async def _claim_job(self, job: dict[str, Any], owner: str) -> dict[str, Any] | None:
         now = datetime.now(UTC)
-        await self.database.execute(
-            """
-            UPDATE ingestion_jobs
-            SET status = 'submitting', remote_state = 'submitting', updated_at = :updated_at
-            WHERE id = :id AND COALESCE(remote_state, status) IN ('pending', 'failed', 'unknown')
-            """,
-            {"id": job["id"], "updated_at": now},
+        async with self.database.transaction() as connection:
+            row = await self.database.fetch_one(
+                """
+                UPDATE ingestion_jobs
+                SET status = 'submitting',
+                    remote_state = 'submitting',
+                    claim_owner = :owner,
+                    updated_at = :updated_at
+                WHERE id = :id
+                  AND COALESCE(remote_state, status) IN
+                    ('pending', 'failed', 'unknown', 'partial_failed')
+                RETURNING *
+                """,
+                {"id": job["id"], "owner": owner, "updated_at": now},
+                connection=connection,
+            )
+        return dict(row) if row else None
+
+    async def _reprocess_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        reprocess = getattr(self.lightrag, "reprocess_failed", None)
+        track_id = job.get("lightrag_track_id")
+        if reprocess is None:
+            return await self._mark_job(
+                job, status="unknown", remote_state="unknown", track_id=track_id
+            )
+        try:
+            await reprocess()
+        except (httpx.TimeoutException, TimeoutError):
+            return await self._mark_job(
+                job, status="unknown", remote_state="unknown", track_id=track_id
+            )
+        except Exception:
+            return await self._mark_job(
+                job, status="failed", remote_state="failed", track_id=track_id
+            )
+        return await self._mark_job(
+            job, status="submitted", remote_state="submitted", track_id=track_id
         )
-        row = await self.database.fetch_one(
-            "SELECT * FROM ingestion_jobs WHERE id = :id", {"id": job["id"]}
-        )
-        if row is None:
-            return None
-        if str(row["remote_state"]) != "submitting":
-            return None
-        return dict(row)
 
     async def _submit_job(
         self, job: dict[str, Any], planned: dict[str, Any]
@@ -250,6 +277,15 @@ class IngestionService:
                 [item[1] for item in planned["items"]],
                 planned["chunk_policy"],
             )
+        except (httpx.TimeoutException, TimeoutError):
+            marked = await self._mark_job(
+                job,
+                status="unknown",
+                remote_state="unknown",
+                track_id=job.get("lightrag_track_id"),
+            )
+            reconciled = await self._reconcile(marked, planned.get("file_sources") or [])
+            return reconciled or marked
         except Exception:
             return await self._mark_job(
                 job, status="failed", remote_state="failed", track_id=None

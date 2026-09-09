@@ -30,9 +30,12 @@ class IncidentClassifier:
     def __init__(self, llm: JSONGenerator | None = None) -> None:
         self.llm = llm
 
+    def classify_heuristic(self, raw_input: str) -> ClassifiedIncident:
+        return _heuristic_classify(raw_input.strip())
+
     async def classify(self, raw_input: str) -> ClassifiedIncident:
         value = raw_input.strip()
-        fallback = _heuristic_classify(value)
+        fallback = self.classify_heuristic(value)
         if not self.llm or not value:
             return fallback
         try:
@@ -45,15 +48,22 @@ class IncidentClassifier:
                 "Classify this raw user input exactly:\n" + value,
             )
             parsed = _ClassificationPayload.model_validate(payload)
+        except TimeoutError:
+            raise
         except (Exception, ValidationError):
             return fallback
         result = ClassifiedIncident(
-            question=parsed.question.strip(),
+            question=parsed.question.strip() or fallback.question,
             logs=_clean_blocks(parsed.logs),
             yaml=_clean_blocks(parsed.yaml),
             events=_clean_blocks(parsed.events),
         )
-        return result if _contains_source(result, value) else fallback
+        if not _contains_source(result, value):
+            return fallback
+        remainder = _uncovered_source(value, result)
+        if remainder:
+            result.logs = _clean_blocks([*result.logs, remainder])
+        return result
 
 
 def _clean_blocks(values: list[str]) -> list[str]:
@@ -69,6 +79,15 @@ def _contains_source(result: ClassifiedIncident, raw_input: str) -> bool:
         for value in [result.question, *result.logs, *result.yaml, *result.events]
         if value
     )
+
+
+def _uncovered_source(raw_input: str, result: ClassifiedIncident) -> str:
+    remaining = raw_input
+    fragments = [result.question, *result.logs, *result.yaml, *result.events]
+    for fragment in fragments:
+        if fragment and fragment in remaining:
+            remaining = remaining.replace(fragment, "", 1)
+    return remaining.strip()
 
 
 def _heuristic_classify(raw_input: str) -> ClassifiedIncident:

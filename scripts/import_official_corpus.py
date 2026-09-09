@@ -365,17 +365,40 @@ async def run(args: argparse.Namespace) -> dict[str, int]:
                     ),
                     flush=True,
                 )
-        if args.wait:
+        job_rows = await database.fetch_all(
+            "SELECT remote_state, status, lightrag_track_id FROM ingestion_jobs"
+        )
+        unfinished = [
+            row
+            for row in job_rows
+            if str(row["remote_state"] or row["status"])
+            not in {"confirmed", "completed", "submitted", "unknown_reconciled"}
+            or not row["lightrag_track_id"]
+        ]
+        if args.wait and tracks and not unfinished:
             await _wait_for_tracks(client, tracks, args.wait_timeout, args.poll_seconds)
-        print(f"[import complete] documents={imported} sections={sections} tracks={len(tracks)}")
-        return {"documents": imported, "sections": sections, "tracks": len(tracks)}
+        complete = bool(tracks) and not unfinished
+        label = "import complete" if complete else "import incomplete"
+        print(
+            f"[{label}] documents={imported} sections={sections} "
+            f"tracks={len(tracks)} unfinished_jobs={len(unfinished)}"
+        )
+        return {
+            "documents": imported,
+            "sections": sections,
+            "tracks": len(tracks),
+            "complete": complete,
+            "unfinished_jobs": len(unfinished),
+        }
     finally:
         await client.close()
         await database.close()
 
 
 def main() -> None:
-    asyncio.run(run(parse_args()))
+    result = asyncio.run(run(parse_args()))
+    if not result.get("complete"):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

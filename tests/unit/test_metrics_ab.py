@@ -17,7 +17,14 @@ def test_retrieval_and_citation_metrics() -> None:
 
     citation = calculate_citation_metrics(
         [{"major": True, "status": "supported", "citation_ids": ["c1"]}],
-        [{"id": "c1", "verified": True, "section_id": "a"}],
+        [
+            {
+                "id": "c1",
+                "verified": True,
+                "section_id": "a",
+                "support_status": "supported",
+            }
+        ],
         {"a"},
     )
     assert citation.major_claim_coverage == 1
@@ -73,6 +80,12 @@ def test_a31_speculation_without_citations_is_zero_grounded_coverage() -> None:
         {"S1"},
     )
     assert unverified.major_claim_coverage == 0
+    missing_status = calculate_citation_metrics(
+        [{"major": True, "status": "supported", "citation_ids": ["c1"]}],
+        [{"id": "c1", "verified": True, "section_id": "S1"}],
+        {"S1"},
+    )
+    assert missing_status.grounded_major_claim_coverage == 0
     positive = calculate_citation_metrics(
         [{"major": True, "status": "supported", "citation_ids": ["c1"]}],
         [

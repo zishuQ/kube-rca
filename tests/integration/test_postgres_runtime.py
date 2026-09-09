@@ -63,8 +63,15 @@ async def test_postgres_baseline_transactions_concurrency_and_bm25() -> None:
         )
         assert concurrent and concurrent["count"] == len(concurrent_ids)
 
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+
+        root = Path(__file__).resolve().parents[2]
+        config = Config(str(root / "alembic.ini"))
+        config.set_main_option("script_location", str(root / "migrations"))
+        head = ScriptDirectory.from_config(config).get_current_head()
         version = await database.fetch_one("SELECT version_num FROM alembic_version")
-        assert version and version["version_num"] == "0001_postgresql_baseline"
+        assert version and version["version_num"] == head
 
         hits = await BM25Retriever(database, MixedTokenizer()).search(
             QueryVariant(

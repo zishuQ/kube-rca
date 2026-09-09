@@ -1,28 +1,33 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
-from typing import Literal
+from decimal import ROUND_DOWN, Decimal
+from typing import Any, Literal, cast
+
+import yaml
 
 from cloud_diag.retrieval.models import Candidate
 
-WorkloadKind = Literal["Deployment", "StatefulSet", "DaemonSet"]
+WorkloadKind = Literal["Deployment", "StatefulSet", "DaemonSet", "Pod"]
 
 _BINARY_UNITS = {
-    "ki": 1024,
-    "mi": 1024**2,
-    "gi": 1024**3,
-    "ti": 1024**4,
-    "pi": 1024**5,
-    "ei": 1024**6,
+    "Ki": 1024,
+    "Mi": 1024**2,
+    "Gi": 1024**3,
+    "Ti": 1024**4,
+    "Pi": 1024**5,
+    "Ei": 1024**6,
 }
 _DECIMAL_UNITS = {
     "k": 1000,
-    "m": 1000**2,
-    "g": 1000**3,
-    "t": 1000**4,
-    "p": 1000**5,
-    "e": 1000**6,
+    "K": 1000,
+    "M": 1000**2,
+    "G": 1000**3,
+    "T": 1000**4,
+    "P": 1000**5,
+    "E": 1000**6,
 }
 _JVM_UNITS = {"k": 1024, "m": 1024**2, "g": 1024**3}
 
@@ -57,34 +62,52 @@ class HeapLimitRelation:
 
 
 def parse_kubernetes_quantity(value: str) -> MemoryQuantity | None:
+    """Parse a Kubernetes resource Quantity. ``m`` is milli; ``M`` is decimal mega."""
+
     raw = value.strip().replace(" ", "").strip("'\"")
     match = re.fullmatch(r"(\d+(?:\.\d+)?)([eE][+-]?\d+)?([A-Za-z]+)?", raw)
     if not match:
         return None
-    number = float(match.group(1) + (match.group(2) or ""))
-    suffix = (match.group(3) or "").casefold()
-    if suffix == "m":
-        amount = int(number * 1_000_000) // 1000
-        return MemoryQuantity(raw=raw, bytes=amount) if amount >= 0 else None
-    if suffix in _BINARY_UNITS:
-        amount = int(number * _BINARY_UNITS[suffix])
-    elif suffix in _DECIMAL_UNITS:
-        amount = int(number * _DECIMAL_UNITS[suffix])
-    elif suffix == "":
-        amount = int(number)
-    else:
+    try:
+        number = Decimal(match.group(1) + (match.group(2) or ""))
+    except Exception:
+        return None
+    if number < 0:
+        return None
+    suffix = match.group(3) or ""
+    try:
+        amount = _quantity_bytes(number, suffix)
+    except ValueError:
         return None
     if amount < 0:
         return None
-    return MemoryQuantity(raw=raw, bytes=amount)
+    return MemoryQuantity(raw=raw, bytes=int(amount))
+
+
+def _quantity_bytes(number: Decimal, suffix: str) -> Decimal:
+    if suffix == "m":
+        return (number / Decimal(1000)).to_integral_value(rounding=ROUND_DOWN)
+    if suffix in _BINARY_UNITS:
+        return (number * Decimal(_BINARY_UNITS[suffix])).to_integral_value(rounding=ROUND_DOWN)
+    folded = {key.casefold(): key for key in _BINARY_UNITS}
+    if suffix.casefold() in folded and suffix.endswith(("i", "I")):
+        canonical = folded[suffix.casefold()]
+        return (number * Decimal(_BINARY_UNITS[canonical])).to_integral_value(
+            rounding=ROUND_DOWN
+        )
+    if suffix in _DECIMAL_UNITS:
+        return (number * Decimal(_DECIMAL_UNITS[suffix])).to_integral_value(rounding=ROUND_DOWN)
+    if suffix == "":
+        return number.to_integral_value(rounding=ROUND_DOWN)
+    raise ValueError(f"unsupported quantity suffix {suffix!r}")
 
 
 def parse_jvm_xmx(value: str) -> MemoryQuantity | None:
     match = re.search(r"-Xmx(\d+(?:\.\d+)?)([kKmMgG])\b", value)
     if not match:
         return None
-    number = float(match.group(1))
-    amount = int(number * _JVM_UNITS[match.group(2).casefold()])
+    number = Decimal(match.group(1))
+    amount = int(number * Decimal(_JVM_UNITS[match.group(2).casefold()]))
     return MemoryQuantity(raw=match.group(0), bytes=amount)
 
 
@@ -104,105 +127,299 @@ def extract_container_facts(
     incident_items: list[tuple[str, Candidate]],
     question: str,
 ) -> ContainerFacts:
-    facts = ContainerFacts()
-    incident_text = "\n".join(item[1].text for item in incident_items)
-    combined = f"{incident_text}\n{question}" if question else incident_text
-    facts.pod_uid = _first(r"(?:uid|podUID)\s*[:=]\s*([0-9a-fA-F-]{8,})", incident_text)
-    facts.namespace = _first(r"namespace:\s*([a-z0-9.-]+)", combined)
-    facts.workload_kind, facts.workload_name = _workload(incident_items, question)
-    containers = _split_containers(incident_items)
-    if len(containers) == 1:
-        facts.container = next(iter(containers))
-        facts.heap, facts.limit, facts.reason, facts.exit_code, facts.restart_count = (
-            containers[facts.container]
-        )
-        facts.source_ids = [item[0] for item in incident_items]
+    parsed: list[tuple[str, _ParsedContainer]] = []
+    for evidence_id, candidate in incident_items:
+        parsed.extend((evidence_id, item) for item in _parse_candidate(candidate.text))
+    identities = {(item.pod_uid, item.container) for _, item in parsed if item.container}
+    if len({uid for uid, _ in identities if uid}) > 1:
+        return ContainerFacts(source_ids=[item[0] for item in incident_items])
+    if len(parsed) == 1:
+        facts = _facts_from_parsed(parsed[0][0], parsed[0][1], incident_items)
+        if facts.workload_kind is None:
+            kind, name = _workload(incident_items, question)
+            facts.workload_kind = kind
+            facts.workload_name = facts.workload_name or name
+        if facts.namespace is None:
+            facts.namespace = _first(r"namespace:\s*([a-z0-9.-]+)", question) or facts.namespace
         return facts
-    if len(containers) > 1:
-        # Multiple containers: keep identity but do not join heap/limit across them.
-        facts.container = None
-        facts.source_ids = [item[0] for item in incident_items]
-        reasons = {item[2] for item in containers.values() if item[2]}
-        exits = {item[3] for item in containers.values() if item[3] is not None}
-        restarts = {item[4] for item in containers.values() if item[4] is not None}
-        if len(reasons) == 1:
-            facts.reason = next(iter(reasons))
-        if len(exits) == 1:
-            facts.exit_code = next(iter(exits))
-        if len(restarts) == 1:
-            facts.restart_count = next(iter(restarts))
-        return facts
-    facts.heap = parse_jvm_xmx(incident_text)
-    limit_raw = _memory_limit_raw(incident_text)
-    facts.limit = parse_kubernetes_quantity(limit_raw) if limit_raw else None
-    facts.reason = _termination_reason(incident_text)
-    facts.exit_code = _int_field(r"exitCode:\s*(-?\d+)", incident_text)
-    facts.restart_count = _int_field(r"restartCount:\s*(\d+)", incident_text)
-    facts.source_ids = [item[0] for item in incident_items]
-    return facts
+    if len({item.container for _, item in parsed if item.container}) == 1 and len(
+        {item.pod_uid for _, item in parsed if item.pod_uid}
+    ) <= 1:
+        merged = _merge_same_identity(parsed)
+        if merged is not None:
+            return _facts_from_parsed(parsed[0][0], merged, incident_items)
+    if not parsed:
+        return _unstructured_facts(incident_items, question)
+    return ContainerFacts(source_ids=[item[0] for item in incident_items])
 
 
-def _split_containers(
+@dataclass(slots=True)
+class _ParsedContainer:
+    container: str | None = None
+    pod_uid: str | None = None
+    namespace: str | None = None
+    heap: MemoryQuantity | None = None
+    limit: MemoryQuantity | None = None
+    reason: str | None = None
+    exit_code: int | None = None
+    restart_count: int | None = None
+    workload_kind: WorkloadKind | None = None
+    workload_name: str | None = None
+
+
+def _facts_from_parsed(
+    evidence_id: str,
+    parsed: _ParsedContainer,
     incident_items: list[tuple[str, Candidate]],
-) -> dict[
-    str, tuple[MemoryQuantity | None, MemoryQuantity | None, str | None, int | None, int | None]
-]:
-    result: dict[
-        str, tuple[MemoryQuantity | None, MemoryQuantity | None, str | None, int | None, int | None]
-    ] = {}
-    for _evidence_id, candidate in incident_items:
-        for name, block in _container_blocks(candidate.text):
-            heap = parse_jvm_xmx(block)
-            limit_raw = _memory_limit_raw(block)
-            limit = parse_kubernetes_quantity(limit_raw) if limit_raw else None
-            reason = _termination_reason(block)
-            exit_code = _int_field(r"exitCode:\s*(-?\d+)", block)
-            restart_count = _int_field(r"restartCount:\s*(\d+)", block)
-            previous = result.get(name)
-            if previous is None:
-                result[name] = (heap, limit, reason, exit_code, restart_count)
-                continue
-            result[name] = (
-                previous[0] or heap,
-                previous[1] or limit,
-                previous[2] or reason,
-                previous[3] if previous[3] is not None else exit_code,
-                previous[4] if previous[4] is not None else restart_count,
+) -> ContainerFacts:
+    return ContainerFacts(
+        container=parsed.container,
+        pod_uid=parsed.pod_uid,
+        heap=parsed.heap,
+        limit=parsed.limit,
+        reason=parsed.reason,
+        exit_code=parsed.exit_code,
+        restart_count=parsed.restart_count,
+        workload_kind=parsed.workload_kind,
+        workload_name=parsed.workload_name,
+        namespace=parsed.namespace,
+        source_ids=[evidence_id]
+        if evidence_id
+        else [item[0] for item in incident_items],
+    )
+
+
+def _merge_same_identity(
+    parsed: list[tuple[str, _ParsedContainer]],
+) -> _ParsedContainer | None:
+    if not parsed:
+        return None
+    merged = parsed[0][1]
+    for _, item in parsed[1:]:
+        if item.pod_uid and merged.pod_uid and item.pod_uid != merged.pod_uid:
+            return None
+        merged.heap = merged.heap or item.heap
+        merged.limit = merged.limit or item.limit
+        merged.reason = merged.reason or item.reason
+        merged.exit_code = (
+            merged.exit_code if merged.exit_code is not None else item.exit_code
+        )
+        merged.restart_count = (
+            merged.restart_count if merged.restart_count is not None else item.restart_count
+        )
+        merged.pod_uid = merged.pod_uid or item.pod_uid
+        merged.namespace = merged.namespace or item.namespace
+        merged.workload_kind = merged.workload_kind or item.workload_kind
+        merged.workload_name = merged.workload_name or item.workload_name
+        merged.container = merged.container or item.container
+    return merged
+
+
+def _parse_candidate(text: str) -> list[_ParsedContainer]:
+    documents = _load_documents(text)
+    parsed: list[_ParsedContainer] = []
+    for document in documents:
+        parsed.extend(_parse_workload(document))
+    if parsed:
+        return parsed
+    fallback = _unstructured_container(text)
+    return [fallback] if fallback.container or fallback.heap or fallback.limit else []
+
+
+def _load_documents(text: str) -> list[Any]:
+    stripped = text.lstrip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            loaded = json.loads(text)
+        except json.JSONDecodeError:
+            loaded = None
+        if isinstance(loaded, dict):
+            return [loaded]
+        if isinstance(loaded, list):
+            return [item for item in loaded if isinstance(item, dict)]
+    try:
+        loaded = list(yaml.safe_load_all(text))
+    except yaml.YAMLError:
+        return []
+    return [item for item in loaded if isinstance(item, dict)]
+
+
+def _parse_workload(document: dict[str, Any]) -> list[_ParsedContainer]:
+    kind = str(document.get("kind") or "")
+    metadata: dict[str, Any] = (
+        document["metadata"] if isinstance(document.get("metadata"), dict) else {}
+    )
+    spec: dict[str, Any] = document["spec"] if isinstance(document.get("spec"), dict) else {}
+    status: dict[str, Any] = (
+        document["status"] if isinstance(document.get("status"), dict) else {}
+    )
+    pod_uid = str(metadata.get("uid") or "") or None
+    namespace = str(metadata.get("namespace") or "") or None
+    workload_name = str(metadata.get("name") or "") or None
+    workload_kind = cast(
+        WorkloadKind | None,
+        kind if kind in {"Deployment", "StatefulSet", "DaemonSet", "Pod"} else None,
+    )
+    containers = spec.get("containers")
+    if kind in {"Deployment", "StatefulSet", "DaemonSet"}:
+        template: dict[str, Any] = (
+            spec["template"] if isinstance(spec.get("template"), dict) else {}
+        )
+        pod_spec: dict[str, Any] = (
+            template["spec"] if isinstance(template.get("spec"), dict) else {}
+        )
+        containers = pod_spec.get("containers")
+        metadata = (
+            template["metadata"] if isinstance(template.get("metadata"), dict) else metadata
+        )
+    if not isinstance(containers, list):
+        return []
+    statuses = {
+        str(item.get("name") or ""): item
+        for item in status.get("containerStatuses") or []
+        if isinstance(item, dict)
+    }
+    result: list[_ParsedContainer] = []
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        name = str(container.get("name") or "") or None
+        if not name:
+            continue
+        result.append(
+            _ParsedContainer(
+                container=name,
+                pod_uid=pod_uid,
+                namespace=namespace,
+                heap=parse_jvm_xmx(_container_env_text(container)),
+                limit=_container_memory_limit(container),
+                reason=_status_reason(statuses.get(name)),
+                exit_code=_status_exit(statuses.get(name)),
+                restart_count=_status_restarts(statuses.get(name)),
+                workload_kind=workload_kind,
+                workload_name=workload_name,
             )
+        )
     return result
 
 
-def _container_blocks(text: str) -> list[tuple[str, str]]:
-    named = re.findall(
-        r"(?:container(?:Statuses)?|name):\s*([A-Za-z0-9][A-Za-z0-9.-]*)",
-        text,
+def _container_env_text(container: dict[str, Any]) -> str:
+    parts = [str(container.get("command") or ""), str(container.get("args") or "")]
+    env = container.get("env")
+    if isinstance(env, list):
+        for item in env:
+            if isinstance(item, dict):
+                parts.append(str(item.get("value") or ""))
+    return " ".join(parts)
+
+
+def _container_memory_limit(container: dict[str, Any]) -> MemoryQuantity | None:
+    resources = container.get("resources")
+    if not isinstance(resources, dict):
+        return None
+    limits = resources.get("limits")
+    if not isinstance(limits, dict):
+        return None
+    raw = limits.get("memory")
+    if raw is None:
+        return None
+    return parse_kubernetes_quantity(str(raw))
+
+
+def _status_reason(status: dict[str, Any] | None) -> str | None:
+    if not status:
+        return None
+    for key in ("lastState", "state"):
+        block = status.get(key)
+        if isinstance(block, dict):
+            terminated = block.get("terminated")
+            if isinstance(terminated, dict) and terminated.get("reason"):
+                return str(terminated["reason"])
+    return None
+
+
+def _status_exit(status: dict[str, Any] | None) -> int | None:
+    if not status:
+        return None
+    for key in ("lastState", "state"):
+        block = status.get(key)
+        if isinstance(block, dict):
+            terminated = block.get("terminated")
+            if isinstance(terminated, dict) and terminated.get("exitCode") is not None:
+                try:
+                    return int(terminated["exitCode"])
+                except (TypeError, ValueError):
+                    return None
+    return None
+
+
+def _status_restarts(status: dict[str, Any] | None) -> int | None:
+    if not status or status.get("restartCount") is None:
+        return None
+    try:
+        return int(status["restartCount"])
+    except (TypeError, ValueError):
+        return None
+
+
+def _unstructured_container(text: str) -> _ParsedContainer:
+    return _ParsedContainer(
+        container=_first(r"(?:container(?:Statuses)?):\s*([A-Za-z0-9][A-Za-z0-9.-]*)", text),
+        pod_uid=_first(r"(?:uid|podUID)\s*[:=]\s*([0-9a-fA-F-]{8,})", text),
+        namespace=_first(r"namespace:\s*([a-z0-9.-]+)", text),
+        heap=parse_jvm_xmx(text),
+        limit=parse_kubernetes_quantity(_memory_limit_raw(text) or "")
+        if _memory_limit_raw(text)
+        else None,
+        reason=_termination_reason(text),
+        exit_code=_int_field(r"exitCode:\s*(-?\d+)", text),
+        restart_count=_int_field(r"restartCount:\s*(\d+)", text),
     )
-    if len(set(named)) >= 2:
-        parts = re.split(r"(?=name:\s*[A-Za-z0-9][A-Za-z0-9.-]*)", text)
-        blocks: list[tuple[str, str]] = []
-        for part in parts:
-            match = re.search(r"name:\s*([A-Za-z0-9][A-Za-z0-9.-]*)", part)
-            if match:
-                blocks.append((match.group(1), part))
-        if blocks:
-            return blocks
-    if named:
-        return [(named[0], text)]
-    return []
+
+
+def _unstructured_facts(
+    incident_items: list[tuple[str, Candidate]], question: str
+) -> ContainerFacts:
+    incident_text = "\n".join(item[1].text for item in incident_items)
+    parsed = [_unstructured_container(item[1].text) for item in incident_items]
+    uids = {item.pod_uid for item in parsed if item.pod_uid}
+    if len(uids) > 1:
+        return ContainerFacts(source_ids=[item[0] for item in incident_items])
+    if len(incident_items) == 1:
+        item = parsed[0]
+        kind, name = _workload(incident_items, question)
+        return ContainerFacts(
+            container=item.container,
+            pod_uid=item.pod_uid,
+            heap=item.heap,
+            limit=item.limit,
+            reason=item.reason,
+            exit_code=item.exit_code,
+            restart_count=item.restart_count,
+            workload_kind=kind,
+            workload_name=name,
+            namespace=item.namespace,
+            source_ids=[incident_items[0][0]],
+        )
+    return ContainerFacts(
+        heap=parse_jvm_xmx(incident_text) if len(incident_items) <= 1 else None,
+        limit=None,
+        reason=_termination_reason(incident_text) if len(uids) <= 1 else None,
+        source_ids=[item[0] for item in incident_items],
+    )
 
 
 def _memory_limit_raw(text: str) -> str | None:
     match = re.search(
         r"limits:\s*\n(?:[ \t].*\n){0,8}?[ \t]+memory:\s*[\"']?"
-        r"(\d+(?:\.\d+)?\s*(?:Ki|Mi|Gi|Ti|Pi|Ei|[kKmMgGtTpPeE]|m)?)",
+        r"(\d+(?:\.\d+)?\s*(?:Ki|Mi|Gi|Ti|Pi|Ei|[kKMGTPE]|m)?)",
         text,
     )
     if match:
         return match.group(1)
     match = re.search(
-        r"memory(?:Limit)?\s*[:=]\s*[\"']?(\d+(?:\.\d+)?\s*(?:Ki|Mi|Gi|Ti|[kKmMgGtT]))",
+        r"memory(?:Limit)?\s*[:=]\s*[\"']?(\d+(?:\.\d+)?\s*(?:Ki|Mi|Gi|Ti|[kKMGTPE]))",
         text,
-        re.IGNORECASE,
     )
     return match.group(1) if match else None
 
@@ -220,10 +437,10 @@ def _workload(
 ) -> tuple[WorkloadKind | None, str | None]:
     text = "\n".join([question, *(item[1].text for item in incident_items)])
     titles = " ".join(item[1].title for item in incident_items)
-    for kind in ("StatefulSet", "DaemonSet", "Deployment"):
+    for kind in ("StatefulSet", "DaemonSet", "Deployment", "Pod"):
         match = re.search(rf"kind:\s*{kind}\b", text, re.IGNORECASE)
         if match:
-            name = _first(r"(?:metadata:\s*\n\s*)?name:\s*([a-z0-9.-]+)", text)
+            name = _first(r"metadata:\s*\n(?:[ \t].*\n)*?[ \t]+name:\s*([a-z0-9.-]+)", text)
             title_match = re.search(rf"{kind}/([a-z0-9.-]+)", titles, re.IGNORECASE)
             return kind, (title_match.group(1) if title_match else name)
         title_match = re.search(rf"{kind}/([a-z0-9.-]+)", titles, re.IGNORECASE)

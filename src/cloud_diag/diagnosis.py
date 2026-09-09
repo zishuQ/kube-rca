@@ -205,8 +205,11 @@ class DiagnosisService:
     async def _diagnose(
         self, request: DiagnosisRequest, model_trace: list[ModelCallTrace]
     ) -> DiagnosisResult:
-        request = await self._prepare_request(request)
         started = time.monotonic()
+        budget = self._budget(
+            "deep" if request.force_depth == "deep" else "fast", started=started
+        )
+        request = await self._prepare_request(request, remaining=budget.remaining_seconds)
         run_id = stable_id(
             "run", datetime.now(UTC).isoformat(), request.question, length=24
         )
@@ -228,7 +231,6 @@ class DiagnosisService:
                 model_trace,
             )
 
-        budget = self._budget("fast")
         budget.consume_rewrite()
         try:
             async with optional_timeout(budget.remaining_seconds):
@@ -571,11 +573,17 @@ class DiagnosisService:
             tokenizer=self.rewriter.tokenizer,
         )
 
-    async def _prepare_request(self, request: DiagnosisRequest) -> DiagnosisRequest:
+    async def _prepare_request(
+        self, request: DiagnosisRequest, *, remaining: float | None = None
+    ) -> DiagnosisRequest:
         sanitized = (
             self._redact_request(request) if self.settings.redact_incident_inputs else request
         )
-        return await self._classify_raw_input(sanitized)
+        try:
+            async with optional_timeout(remaining):
+                return await self._classify_raw_input(sanitized)
+        except TimeoutError:
+            return await self._classify_raw_input(sanitized, allow_llm=False)
 
     def _redact_request(self, request: DiagnosisRequest) -> DiagnosisRequest:
         return request.model_copy(
@@ -611,9 +619,11 @@ class DiagnosisService:
                         "content_sha256": sha256_text(content),
                     }
                 )
+        raw_input = request.raw_input or ""
         manifest = {
             "version": REDACTION_POLICY_VERSION,
-            "question": request.question,
+            "question": request.question if not raw_input else "",
+            "raw_input_sha256": sha256_text(raw_input) if raw_input else "",
             "force_depth": request.force_depth,
             "products": request.products,
             "product_versions": request.product_versions,
@@ -621,26 +631,29 @@ class DiagnosisService:
                 role: choice.model_dump(mode="json")
                 for role, choice in sorted(request.model_overrides.items())
             },
-            "artifacts": artifacts,
+            "artifacts": [] if raw_input else artifacts,
         }
         return sha256_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True))
 
-    async def _classify_raw_input(self, request: DiagnosisRequest) -> DiagnosisRequest:
+    async def _classify_raw_input(
+        self, request: DiagnosisRequest, *, allow_llm: bool = True
+    ) -> DiagnosisRequest:
         if not request.raw_input:
             return request
-        classified = await self.incident_classifier.classify(request.raw_input)
+        if allow_llm:
+            classified = await self.incident_classifier.classify(request.raw_input)
+        else:
+            classified = self.incident_classifier.classify_heuristic(request.raw_input)
         question = classified.question or request.question
-        # Keep the untouched original as a searchable incident attachment when
-        # automatic classification cannot confidently split it into blocks.
         if not any((classified.logs, classified.yaml, classified.events)):
             classified.logs = [request.raw_input]
         return request.model_copy(
             update={
                 "question": question,
                 "artifacts": IncidentArtifacts(
-                    logs=classified.logs,
-                    yaml=classified.yaml,
-                    events=classified.events,
+                    logs=_unique_blocks([*request.artifacts.logs, *classified.logs]),
+                    yaml=_unique_blocks([*request.artifacts.yaml, *classified.yaml]),
+                    events=_unique_blocks([*request.artifacts.events, *classified.events]),
                 ),
             }
         )
@@ -664,22 +677,26 @@ class DiagnosisService:
             },
         )
 
-    def _budget(self, depth: str) -> PlannerBudget:
+    def _budget(self, depth: str, *, started: float | None = None) -> PlannerBudget:
         settings = self.settings.planner
         if depth == "deep":
-            return PlannerBudget(
+            budget = PlannerBudget(
                 max_steps=settings.deep_max_steps,
                 max_rewrite_calls=settings.deep_max_rewrite_calls,
                 max_elapsed_ms=settings.deep_timeout_ms,
                 max_retrieval_tokens=settings.deep_retrieval_tokens,
                 max_agent_calls=settings.deep_agent_calls,
             )
-        return PlannerBudget(
-            max_steps=settings.fast_max_steps,
-            max_rewrite_calls=settings.fast_max_rewrite_calls,
-            max_elapsed_ms=settings.fast_timeout_ms,
-            max_retrieval_tokens=settings.fast_retrieval_tokens,
-        )
+        else:
+            budget = PlannerBudget(
+                max_steps=settings.fast_max_steps,
+                max_rewrite_calls=settings.fast_max_rewrite_calls,
+                max_elapsed_ms=settings.fast_timeout_ms,
+                max_retrieval_tokens=settings.fast_retrieval_tokens,
+            )
+        if started is not None:
+            budget.started = started
+        return budget
 
     def _incident_evidence(
         self, run_id: str, artifacts: IncidentArtifacts
@@ -1019,6 +1036,10 @@ class DiagnosisService:
                 },
                 connection=connection,
             )
+
+
+def _unique_blocks(values: list[str]) -> list[str]:
+    return list(dict.fromkeys(value for value in values if value.strip()))
 
 
 def _extract_clues(text: str) -> list[str]:
