@@ -7,12 +7,15 @@ import importlib.util
 import os
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy.engine import make_url
 
+from cloud_diag.api import routes_ingest
 from cloud_diag.db.connection import Database
 from cloud_diag.ingest.service import IngestionService
 from cloud_diag.planner.events import AgentEventStore
@@ -113,3 +116,66 @@ async def test_postgres_snapshot_is_persisted_once(recovery_db):
     record = await events.get("run")
     assert record.input_hash == "hash"
     assert record.request_snapshot == snapshot
+
+
+async def test_postgres_status_poll_cannot_overwrite_new_claim(recovery_db, monkeypatch):
+    await recovery_db.execute(
+        "UPDATE ingestion_jobs SET status='failed',remote_state='failed',"
+        "lightrag_track_id='old-track' WHERE id='old'"
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def track_status(_):
+        entered.set()
+        await release.wait()
+        return {"total_count": 1, "status_summary": {"failed": 1}}
+
+    container = SimpleNamespace(
+        database=recovery_db, lightrag=SimpleNamespace(track_status=track_status)
+    )
+    monkeypatch.setattr(routes_ingest, "get_container", lambda _: container)
+    task = asyncio.create_task(routes_ingest.ingestion_status("old", None))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        service = IngestionService(recovery_db, None, None, None, None, None)
+        claim = await service._claim_job({"id": "old"}, "new-worker")
+        assert claim is not None
+        begun = await service._begin_submission(claim)
+        assert begun is not None
+        release.set()
+        result = await asyncio.wait_for(task, 5)
+        assert result.local_status == "submitting"
+        row = await recovery_db.fetch_one("SELECT * FROM ingestion_jobs WHERE id='old'")
+        assert row["remote_state"] == "submitting"
+        assert row["claim_owner"] == "new-worker"
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_postgres_unknown_retry_stays_unknown_until_completed(recovery_db, monkeypatch):
+    await recovery_db.execute(
+        "UPDATE ingestion_jobs SET status='unknown',remote_state='unknown',"
+        "lightrag_track_id='old-track' WHERE id='old'"
+    )
+    remote = SimpleNamespace(
+        track_status=AsyncMock(
+            return_value={
+                "total_count": 1,
+                "status_summary": {"failed": 1},
+            }
+        )
+    )
+    monkeypatch.setattr(
+        routes_ingest,
+        "get_container",
+        lambda _: SimpleNamespace(
+            database=recovery_db,
+            lightrag=remote,
+        ),
+    )
+    result = await routes_ingest.ingestion_status("old", None)
+    assert result.local_status == "unknown"
+    remote.track_status.return_value = {"total_count": 1, "status_summary": {"processed": 1}}
+    result = await routes_ingest.ingestion_status("old", None)
+    assert result.local_status == "completed"

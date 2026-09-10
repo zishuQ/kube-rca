@@ -9,6 +9,7 @@ import uuid
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from functools import partial
+from itertools import zip_longest
 from typing import Any, Literal, cast
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -21,6 +22,7 @@ from cloud_diag.compat import LIGHTRAG_COMMIT, LIGHTRAG_VERSION
 from cloud_diag.config import AppSettings, ModelRole
 from cloud_diag.db.connection import Database
 from cloud_diag.ingest.incident_classifier import IncidentClassifier
+from cloud_diag.ingest.incident_selection import select_incident_evidence
 from cloud_diag.ingest.normalizers import DocumentInput, NormalizationContext, NormalizerRegistry
 from cloud_diag.ingest.redaction import (
     REDACTION_POLICY_VERSION,
@@ -80,6 +82,22 @@ class DiagnosisRequest(BaseModel):
     products: list[Literal["kubernetes"]] = Field(default_factory=list, max_length=3)
     product_versions: list[str] = Field(default_factory=list, max_length=10)
     model_overrides: dict[ModelRole, ModelOverride] = Field(default_factory=dict, max_length=6)
+
+
+class PreparedIncidentArtifacts(IncidentArtifacts):
+    # Public limits apply before classification. Internal merging must not turn
+    # separately valid documents into an oversized document or discard blocks.
+    logs: list[str] = Field(default_factory=list)
+    yaml: list[str] = Field(default_factory=list)
+    events: list[str] = Field(default_factory=list)
+
+
+class DiagnosisSnapshot(DiagnosisRequest):
+    # Redaction can expand strings; old snapshots can also contain a long
+    # classified question. The external request validator is not a storage schema.
+    question: str = Field(min_length=1)
+    raw_input: str | None = None
+    artifacts: PreparedIncidentArtifacts = Field(default_factory=PreparedIncidentArtifacts)
 
 
 class DiagnosisResult(BaseModel):
@@ -486,7 +504,7 @@ class DiagnosisService:
             return run_id
         if record.request_snapshot is None:
             raise ValueError("RESUME_INPUT_SNAPSHOT_UNAVAILABLE")
-        request = DiagnosisRequest.model_validate(record.request_snapshot)
+        request = DiagnosisSnapshot.model_validate(record.request_snapshot)
         request._original_input_hash = record.input_hash
         incident_candidates, artifact_kinds, incident_clues = self._incident_evidence(
             run_id, request.artifacts
@@ -620,8 +638,9 @@ class DiagnosisService:
                 prepared = await self._classify_raw_input(sanitized)
         except TimeoutError:
             prepared = await self._classify_raw_input(sanitized, allow_llm=False)
-        prepared._original_input_hash = original_hash
-        return prepared
+        snapshot = DiagnosisSnapshot.model_validate(prepared.model_dump(mode="json"))
+        snapshot._original_input_hash = original_hash
+        return snapshot
 
     def _redact_request(self, request: DiagnosisRequest) -> DiagnosisRequest:
         return request.model_copy(
@@ -680,15 +699,24 @@ class DiagnosisService:
             classified = await self.incident_classifier.classify(request.raw_input)
         else:
             classified = self.incident_classifier.classify_heuristic(request.raw_input)
-        question = classified.question or request.question
         if not any((classified.logs, classified.yaml, classified.events)):
             classified.logs = [request.raw_input]
+        elif (
+            classified.question
+            and classified.question != request.question
+            and not any(
+                classified.question in block
+                for block in [*classified.logs, *classified.yaml, *classified.events]
+            )
+        ):
+            classified.logs = [*classified.logs, classified.question]
         return request.model_copy(
             update={
-                "question": question,
-                "artifacts": IncidentArtifacts(
+                # Preserve the explicit question; classified material belongs
+                # in attachments, not in the bounded public question field.
+                "artifacts": PreparedIncidentArtifacts(
                     logs=_merge_blocks(request.artifacts.logs, classified.logs),
-                    yaml=_merge_blocks(request.artifacts.yaml, classified.yaml, yaml=True),
+                    yaml=_merge_blocks(request.artifacts.yaml, classified.yaml),
                     events=_merge_blocks(request.artifacts.events, classified.events),
                 ),
             }
@@ -757,6 +785,13 @@ class DiagnosisService:
 
         candidates: list[Candidate] = []
         clues: list[str] = []
+        # Interleave attachment kinds so a full logs list cannot starve YAML
+        # and events. Classified blocks are first within each kind.
+        groups = [
+            [document for document in documents if document.kind == kind]
+            for kind in ("logs", "kubernetes_yaml", "events")
+        ]
+        documents = [item for row in zip_longest(*groups) for item in row if item is not None]
         for document in documents:
             content = (
                 redact_secrets(document.content)
@@ -779,9 +814,14 @@ class DiagnosisService:
                 raise IncidentArtifactError(
                     f"Invalid {safe_document.kind} attachment: {safe_document.path}"
                 ) from exc
-            for section in sections[:20]:
+            for section in sections:
                 section_id = stable_id(
-                    "incident", run_id, safe_document.path, section.anchor, length=32
+                    "incident",
+                    run_id,
+                    safe_document.path,
+                    section.anchor,
+                    sha256_text(section.content),
+                    length=32,
                 )
                 candidates.append(
                     Candidate(
@@ -804,9 +844,11 @@ class DiagnosisService:
                         metadata=section.metadata,
                     )
                 )
-                clues.extend(_extract_clues(section.content))
         artifact_kinds: list[str] = [str(document.kind) for document in documents]
-        return candidates[:20], artifact_kinds, list(dict.fromkeys(clues))[:20]
+        selected = select_incident_evidence(candidates)
+        for candidate in selected:
+            clues.extend(_extract_clues(candidate.text))
+        return selected, artifact_kinds, list(dict.fromkeys(clues))[:20]
 
     async def _start_run(
         self,
@@ -1078,14 +1120,8 @@ def _unique_blocks(values: list[str]) -> list[str]:
     return list(dict.fromkeys(value for value in values if value.strip()))
 
 
-def _merge_blocks(original: list[str], classified: list[str], *, yaml: bool = False) -> list[str]:
-    blocks = _unique_blocks([*original, *classified])
-    if len(blocks) <= 10:
-        return blocks
-    # The public limit applies to each submitted list. Internal classification
-    # can add blocks: combine them without dropping any content or YAML boundary.
-    separator = "\n---\n" if yaml else "\n\n"
-    return [*blocks[:9], separator.join(blocks[9:])]
+def _merge_blocks(original: list[str], classified: list[str]) -> list[str]:
+    return _unique_blocks([*classified, *original])
 
 
 def _extract_clues(text: str) -> list[str]:

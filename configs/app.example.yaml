@@ -126,7 +126,7 @@ planner:
   max_variants_per_rewrite: 3
 
 agentic_rag:
-  graph_version: deep-v3
+  graph_version: deep-v4
   max_retrieval_rounds: 3
   max_control_calls: 3
   max_answer_repairs: 1

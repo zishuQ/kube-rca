@@ -6,7 +6,7 @@ from typing import Any
 
 import yaml
 
-REDACTION_POLICY_VERSION = "redaction-policy-v4"
+REDACTION_POLICY_VERSION = "redaction-policy-v5"
 REDACTED = "[REDACTED]"
 REDACTED_KEY = "[REDACTED_PRIVATE_KEY]"
 
@@ -29,7 +29,7 @@ _SENSITIVE_KEY = re.compile(
 _ENV_NAME = re.compile(
     r"(PASSWORD|PASSWD|TOKEN|SECRET|API[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL)", re.I
 )
-_FENCED = re.compile(r"(?m)^([ \t]*)(`{3,}|~{3,})[^\n]*\n(.*?)^\1\2[ \t]*$", re.S)
+_FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[^\n]*$")
 _MAX_DEPTH = 32
 _MAX_PARSE_CHARS = 2_000_000
 
@@ -47,14 +47,33 @@ def redact_question(value: str) -> str:
 def _redact_mixed(value: str, *, depth: int = 0) -> str:
     if depth >= _MAX_DEPTH or len(value) > _MAX_PARSE_CHARS:
         return REDACTED
-    # Parse fences independently of the user's surrounding prose.
-    if _FENCED.search(value):
-        value = _FENCED.sub(
-            lambda match: match.group(0).replace(
-                match.group(3), _redact_mixed(match.group(3), depth=depth + 1), 1
-            ),
-            value,
+    value = value.replace("\r\n", "\n").replace("\r", "\n")
+    # Markdown permits longer closing fences and unclosed fences through EOF.
+    # Scan once instead of relying on an exact-indent/exact-length backreference.
+    lines = value.splitlines(keepends=True)
+    index = 0
+    parts: list[str] = []
+    while index < len(lines):
+        opening = _FENCE_OPEN.fullmatch(lines[index].rstrip("\n"))
+        if opening is None:
+            parts.append(lines[index])
+            index += 1
+            continue
+        fence = opening.group(1)
+        closing = re.compile(
+            r"[ \t]{0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*"
         )
+        end = index + 1
+        while end < len(lines) and not closing.fullmatch(lines[end].rstrip("\n")):
+            end += 1
+        body = "".join(lines[index + 1 : end])
+        parts.extend((lines[index], _redact_mixed(body, depth=depth + 1)))
+        if end < len(lines):
+            if body.endswith("\n") and not parts[-1].endswith("\n"):
+                parts.append("\n")
+            parts.append(lines[end])
+        index = end + 1
+    value = "".join(parts)
     documents, kind = _try_parse_documents(value)
     if documents is not None:
         redacted = [_redact_data(item, depth=depth + 1) for item in documents]
@@ -69,7 +88,7 @@ def _redact_mixed(value: str, *, depth: int = 0) -> str:
             dumped = "---\n" + dumped
         return dumped + ("\n" if value.endswith("\n") else "")
     decoder = json.JSONDecoder()
-    parts: list[str] = []
+    parts = []
     start = 0
     index = 0
     attempts = 0

@@ -356,30 +356,33 @@ def _container_memory_limit(container: dict[str, Any]) -> MemoryQuantity | None:
     return parse_kubernetes_quantity(str(raw))
 
 
-def _status_reason(status: dict[str, Any] | None) -> str | None:
+def _termination(status: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Select one termination record; never combine current and previous fields."""
     if not status:
         return None
-    for key in ("lastState", "state"):
+    for key in ("state", "lastState"):
         block = status.get(key)
         if isinstance(block, dict):
             terminated = block.get("terminated")
-            if isinstance(terminated, dict) and terminated.get("reason"):
-                return str(terminated["reason"])
+            if isinstance(terminated, dict):
+                return terminated
+    return None
+
+
+def _status_reason(status: dict[str, Any] | None) -> str | None:
+    terminated = _termination(status)
+    if terminated and terminated.get("reason"):
+        return str(terminated["reason"])
     return None
 
 
 def _status_exit(status: dict[str, Any] | None) -> int | None:
-    if not status:
-        return None
-    for key in ("lastState", "state"):
-        block = status.get(key)
-        if isinstance(block, dict):
-            terminated = block.get("terminated")
-            if isinstance(terminated, dict) and terminated.get("exitCode") is not None:
-                try:
-                    return int(terminated["exitCode"])
-                except (TypeError, ValueError):
-                    return None
+    terminated = _termination(status)
+    if terminated and terminated.get("exitCode") is not None:
+        try:
+            return int(terminated["exitCode"])
+        except (TypeError, ValueError):
+            return None
     return None
 
 

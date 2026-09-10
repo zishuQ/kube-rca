@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
 from cloud_diag.answer.evidence_graph import EvidenceGraphBuilder
@@ -315,7 +316,10 @@ def test_full_diagnosis_requires_diverse_official_citations() -> None:
     assert _needs_citation_diversity_repair(answer, diversity) is True
 
 
-async def test_deep_graph_retrieves_grades_supplements_regrades_and_answers() -> None:
+@pytest.mark.parametrize("resume_without_checkpoint", [False, True])
+async def test_deep_graph_retrieves_grades_supplements_regrades_and_answers(
+    resume_without_checkpoint: bool,
+) -> None:
     registry = _Registry()
     retrieval = _Retrieval(registry)
     rewriter = _Rewriter()
@@ -351,7 +355,7 @@ async def test_deep_graph_retrieves_grades_supplements_regrades_and_answers() ->
     state = await graph.run(
         {
             "run_id": "run-deep-loop",
-            "graph_version": "deep-v2",
+            "graph_version": graph.settings.graph_version,
             "question": "Pod OOMKilled memory limit",
             "retrieval_query": "Pod OOMKilled memory limit",
             "route": {"depth": "deep", "reason_codes": ["TEST"]},
@@ -366,6 +370,7 @@ async def test_deep_graph_retrieves_grades_supplements_regrades_and_answers() ->
             "incident_clues": [],
             "model_trace": [],
         },
+        resume=resume_without_checkpoint,
     )
 
     grades = [payload for event, payload in events.events if event == "evidence.graded"]
@@ -382,3 +387,11 @@ async def test_deep_graph_retrieves_grades_supplements_regrades_and_answers() ->
     assert state["retrieval_round"] == 2
     assert state["result"]["answer"]["claims"][0]["status"] == "supported"
     assert persisted == ["run-deep-loop"]
+    resumed = await graph.run(
+        {"run_id": "run-deep-loop"},
+        {"incident_candidates": [], "artifact_kinds": [], "incident_clues": [], "model_trace": []},
+        resume=True,
+    )
+    assert resumed["result"] == state["result"]
+    assert persisted == ["run-deep-loop"]
+    assert rewriter.calls == 2

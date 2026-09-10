@@ -205,6 +205,16 @@ class IngestionService:
             claimed = await self._claim_job(current, owner, reconcile_only=True)
             if not claimed:
                 return await self._refresh_job(current)
+            if claimed.get("lightrag_track_id"):
+                # Finding the old track says nothing about whether a retry was
+                # accepted. Polling may confirm completion, but must not turn an
+                # old failure into permission to repeat an ambiguous reprocess.
+                return await self._mark_job(
+                    claimed,
+                    status="unknown",
+                    remote_state="unknown",
+                    track_id=claimed["lightrag_track_id"],
+                )
             found = await self._reconcile(claimed, _file_sources(current, planned))
             return found or await self._mark_job(
                 claimed,
@@ -305,14 +315,9 @@ class IngestionService:
             )
         try:
             await reprocess()
-        except (httpx.TimeoutException, TimeoutError):
-            return await self._mark_job(
-                job, status="unknown", remote_state="unknown", track_id=track_id
-            )
-        except Exception:
-            return await self._mark_job(
-                job, status="failed", remote_state="failed", track_id=track_id
-            )
+        except Exception as exc:
+            state = "failed" if _definitely_not_accepted(exc) else "unknown"
+            return await self._mark_job(job, status=state, remote_state=state, track_id=track_id)
         return await self._mark_job(
             job, status="submitted", remote_state="submitted", track_id=track_id
         )
@@ -326,13 +331,7 @@ class IngestionService:
             )
         except Exception as exc:
             # Only failures known to precede acceptance are safe to submit again.
-            rejected = isinstance(
-                exc, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout
-            )
-            rejected = rejected or (
-                isinstance(exc, LightRAGError) and exc.status_code in {400, 401, 403, 404, 413, 422}
-            )
-            if rejected:
+            if _definitely_not_accepted(exc):
                 return await self._mark_job(
                     job, status="failed", remote_state="failed", track_id=None
                 )
@@ -410,6 +409,12 @@ class IngestionService:
                 connection=connection,
             )
         return dict(row) if row else await self._refresh_job(job)
+
+
+def _definitely_not_accepted(exc: Exception) -> bool:
+    return isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout) or (
+        isinstance(exc, LightRAGError) and exc.status_code in {400, 401, 403, 404, 413, 422}
+    )
 
 
 def batch_identity(

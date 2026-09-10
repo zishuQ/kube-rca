@@ -254,11 +254,20 @@ class DeepAgenticGraph:
         config: Any = {
             "configurable": {
                 "thread_id": run_id,
-                "checkpoint_ns": self.settings.graph_version,
+                # LangGraph owns checkpoint_ns (root is empty; nonempty names
+                # address subgraphs). Graph compatibility is checked by the
+                # service's agent_runs.graph_version before acquiring the run.
+                "checkpoint_ns": "",
             },
             "recursion_limit": self.settings.recursion_limit,
         }
-        invocation: DeepRAGState | None = None if resume else initial_state
+        invocation: DeepRAGState | None = initial_state
+        if resume:
+            checkpoint = await self.graph.aget_state(config)
+            # The entry budget can expire before LangGraph saves its first
+            # checkpoint. Only an existing checkpoint can accept a None input.
+            if checkpoint.created_at is not None:
+                invocation = None
         result = await self.graph.ainvoke(invocation, config=config, context=context)
         return cast(DeepRAGState, result)
 

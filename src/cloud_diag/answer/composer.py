@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from cloud_diag.answer.citation_validator import CitationValidator, ClaimDraft
 from cloud_diag.answer.models import DiagnosticAnswer
 from cloud_diag.answer.oom import compare_heap_and_limit, extract_container_facts
+from cloud_diag.ingest.incident_selection import incident_evidence_warnings
 from cloud_diag.planner.budget import estimate_tokens
 from cloud_diag.retrieval.models import Candidate
 
@@ -158,7 +159,8 @@ class AnswerComposer:
             summary = "当前证据不足，以下内容均已标记为推测，需要继续核实。"
         else:
             summary = "未检索到足以形成诊断结论的证据。"
-        warnings = list(validated.warnings)
+        incident_warnings = incident_evidence_warnings(candidates)
+        warnings = [*validated.warnings, *incident_warnings]
         if generation_degraded:
             warnings.append("GENERATION_DEGRADED")
         elif generation_repaired:
@@ -170,7 +172,7 @@ class AnswerComposer:
             claims=validated.claims,
             citations=validated.citations,
             warnings=list(dict.fromkeys(warnings)),
-            degraded=degraded,
+            degraded=degraded or bool(incident_warnings),
         )
 
     async def compose_extractive(
@@ -202,12 +204,15 @@ class AnswerComposer:
                 else "当前证据不足，以下内容均已标记为推测，需要继续核实。"
             )
         )
+        incident_warnings = incident_evidence_warnings(candidates)
         return DiagnosticAnswer(
             summary=summary,
             claims=validated.claims,
             citations=validated.citations,
-            warnings=list(dict.fromkeys([*validated.warnings, "GENERATION_DEGRADED"])),
-            degraded=degraded,
+            warnings=list(
+                dict.fromkeys([*validated.warnings, "GENERATION_DEGRADED", *incident_warnings])
+            ),
+            degraded=degraded or bool(incident_warnings),
         )
 
     async def _draft(

@@ -66,15 +66,41 @@ async def ingestion_status(job_id: str, request: Request) -> IngestionStatus:
                     remote_available=True,
                 )
                 total = total_raw if isinstance(total_raw, int) else None
-                local_status = aggregate
-                await container.database.execute(
-                    """
-                    UPDATE ingestion_jobs
-                    SET status=:status, remote_state=:status, updated_at=now()
-                    WHERE id=:job_id
-                    """,
-                    {"status": local_status, "job_id": job_id},
-                )
+                # A previous track's failed/processing state does not prove a
+                # new reprocess request was accepted. Completion is conclusive.
+                if local_status in {"unknown", "submitting"} and aggregate != "completed":
+                    aggregate = "unknown"
+                async with container.database.transaction() as connection:
+                    updated = await container.database.fetch_one(
+                        """
+                        UPDATE ingestion_jobs
+                        SET status=:status, remote_state=:status, updated_at=now()
+                        WHERE id=:job_id
+                          AND COALESCE(remote_state, status)=:expected_state
+                          AND lightrag_track_id=:track_id
+                          AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                        RETURNING status, remote_state
+                        """,
+                        {
+                            "status": aggregate,
+                            "job_id": job_id,
+                            "expected_state": local_status,
+                            "track_id": track_id,
+                        },
+                        connection=connection,
+                    )
+                if updated:
+                    local_status = str(updated["remote_state"] or updated["status"])
+                else:
+                    # Another worker owns/changed the row while the HTTP query
+                    # was in flight. Do not report the stale result as persisted.
+                    current = await container.database.fetch_one(
+                        "SELECT status, remote_state FROM ingestion_jobs WHERE id=:job_id",
+                        {"job_id": job_id},
+                    )
+                    if current:
+                        local_status = str(current["remote_state"] or current["status"])
+                    aggregate = local_status
         except Exception:
             remote = {"status": "unavailable"}
             query_error = "REMOTE_STATUS_UNAVAILABLE"

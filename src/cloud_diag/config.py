@@ -156,7 +156,7 @@ class PlannerSettings(BaseModel):
 
 
 class AgenticRAGSettings(BaseModel):
-    graph_version: str = Field(default="deep-v3", pattern=r"^[a-z0-9-]{1,32}$")
+    graph_version: str = Field(default="deep-v4", pattern=r"^[a-z0-9-]{1,32}$")
     max_retrieval_rounds: int = Field(default=3, ge=1, le=6)
     max_control_calls: int = Field(default=3, ge=0, le=8)
     max_answer_repairs: int = Field(default=1, ge=0, le=2)

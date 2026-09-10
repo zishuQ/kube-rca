@@ -310,7 +310,8 @@ async def test_t06_ten_explicit_attachments_plus_classified_input_remain_valid()
         artifacts=IncidentArtifacts(logs=[f"existing line {i}" for i in range(10)]),
     )
     prepared = await service._prepare_request(request)
-    assert len(prepared.artifacts.logs) <= 10
+    assert len(request.artifacts.logs) == 10  # Public limit remains unchanged.
+    assert len(prepared.artifacts.logs) == 11  # Internal inputs retain block boundaries.
     assert all(f"existing line {i}" in str(prepared.artifacts) for i in range(10))
     assert "ERROR new failure" in str(prepared.artifacts)
     assert (await service.diagnose(request)).run_id
